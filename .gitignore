@@ -1,0 +1,10 @@
+models/
+target/
+/target
+target-*/
+runs/*
+!runs/checks/
+.venv/
+__pycache__/
+*.bin
+.DS_Store

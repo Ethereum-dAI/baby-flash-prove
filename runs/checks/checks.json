@@ -1,0 +1,1480 @@
+{
+ "summary": {
+  "control_seed": "0xa2545f4cd6a7c824",
+  "perturb": {
+   "index": 497289,
+   "new": -209,
+   "old": -210,
+   "tensor": "l0.Wq",
+   "weights_blake3_after": "9e208633f95d984525968d797bea036c3d61fe7dbddfcd57643b557d9f662153",
+   "weights_blake3_before": "85f4fba90f3ad6dd89de1e5e3084886cff3010dc6ee2704e41259e8f5f6a78b4"
+  },
+  "RUN": {
+   "sessions": {
+    "1": {
+     "proofs": 5,
+     "accepted": 5
+    },
+    "2": {
+     "proofs": 5,
+     "accepted": 5
+    },
+    "3": {
+     "proofs": 5,
+     "accepted": 5
+    }
+   },
+   "prove_failures": [],
+   "prove_seconds": [
+    87.32,
+    87.18,
+    88.09,
+    87.71,
+    87.47,
+    88.06,
+    87.79,
+    87.57,
+    87.55,
+    87.38,
+    87.2,
+    121.65,
+    131.97,
+    131.99,
+    132.17
+   ]
+  },
+  "MODEL": {
+   "P1": {
+    "no_accepted_proof": 3,
+    "of": 3,
+    "refusals": [
+     {
+      "prove_s": 42.352173484,
+      "refused": "prover failed its own check: check failed: sumcheck round 0",
+      "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+     },
+     {
+      "prove_s": 42.095384476,
+      "refused": "prover failed its own check: check failed: sumcheck round 0",
+      "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+     },
+     {
+      "prove_s": 42.229947796,
+      "refused": "prover failed its own check: check failed: sumcheck round 0",
+      "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+     }
+    ]
+   },
+   "C3": {
+    "refused": 3,
+    "of": 3,
+    "twins_accepted": 3,
+    "twins": 3,
+    "why": [
+     "check failed: proof of work"
+    ]
+   }
+  },
+  "PROMPT": {
+   "C2": {
+    "refused": 3,
+    "of": 3,
+    "twins_accepted": 3,
+    "twins": 3,
+    "why": [
+     "check failed: proof of work"
+    ]
+   }
+  },
+  "REPLY": {
+   "coverage": "512 of 512 reply tokens in every proof (the statement checks every reply position)",
+   "C1": {
+    "first": {
+     "refused": 3,
+     "of": 3,
+     "twins_accepted": 9,
+     "twins": 9,
+     "why": [
+      "check failed: proof of work"
+     ]
+    },
+    "last": {
+     "refused": 3,
+     "of": 3,
+     "twins_accepted": 9,
+     "twins": 9,
+     "why": [
+      "check failed: proof of work"
+     ]
+    },
+    "interior": {
+     "refused": 3,
+     "of": 3,
+     "twins_accepted": 9,
+     "twins": 9,
+     "why": [
+      "check failed: proof of work"
+     ]
+    }
+   }
+  },
+  "VERIFY_WITHOUT_WEIGHTS": {
+   "calls": 45,
+   "model_files_opened": [],
+   "container": [
+    "gpu devices: 0",
+    "model files on the filesystem:",
+    "end"
+   ],
+   "verify_seconds_honest": [
+    3.423850552,
+    3.715941926,
+    3.416549579,
+    3.797857687,
+    3.484448931,
+    3.220712893,
+    3.185687065,
+    3.60024847,
+    3.24024512,
+    3.485703983,
+    3.463978368,
+    3.356598797,
+    3.070030993,
+    3.8562193430000002,
+    3.5445984900000003
+   ]
+  },
+  "all_as_expected": true
+ },
+ "calls": [
+  {
+   "id": "honest-s1-0",
+   "kind": "honest",
+   "slot": 1,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.423850552
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "honest-s1-1",
+   "kind": "honest",
+   "slot": 1,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-1.json",
+   "proof": "s1-1.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.715941926
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-1.bin",
+    "/v/public.json",
+    "/v/tokens/s1-1.json"
+   ]
+  },
+  {
+   "id": "honest-s1-2",
+   "kind": "honest",
+   "slot": 1,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-2.json",
+   "proof": "s1-2.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.416549579
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-2.bin",
+    "/v/public.json",
+    "/v/tokens/s1-2.json"
+   ]
+  },
+  {
+   "id": "honest-s1-3",
+   "kind": "honest",
+   "slot": 1,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-3.json",
+   "proof": "s1-3.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.797857687
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-3.bin",
+    "/v/public.json",
+    "/v/tokens/s1-3.json"
+   ]
+  },
+  {
+   "id": "honest-s1-4",
+   "kind": "honest",
+   "slot": 1,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-4.json",
+   "proof": "s1-4.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.484448931
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-4.bin",
+    "/v/public.json",
+    "/v/tokens/s1-4.json"
+   ]
+  },
+  {
+   "id": "honest-s2-0",
+   "kind": "honest",
+   "slot": 2,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s2-0.json",
+   "proof": "s2-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.220712893
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s2-0.bin",
+    "/v/public.json",
+    "/v/tokens/s2-0.json"
+   ]
+  },
+  {
+   "id": "honest-s2-1",
+   "kind": "honest",
+   "slot": 2,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s2-1.json",
+   "proof": "s2-1.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.185687065
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s2-1.bin",
+    "/v/public.json",
+    "/v/tokens/s2-1.json"
+   ]
+  },
+  {
+   "id": "honest-s2-2",
+   "kind": "honest",
+   "slot": 2,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s2-2.json",
+   "proof": "s2-2.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.60024847
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s2-2.bin",
+    "/v/public.json",
+    "/v/tokens/s2-2.json"
+   ]
+  },
+  {
+   "id": "honest-s2-3",
+   "kind": "honest",
+   "slot": 2,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s2-3.json",
+   "proof": "s2-3.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.24024512
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s2-3.bin",
+    "/v/public.json",
+    "/v/tokens/s2-3.json"
+   ]
+  },
+  {
+   "id": "honest-s2-4",
+   "kind": "honest",
+   "slot": 2,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s2-4.json",
+   "proof": "s2-4.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.485703983
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s2-4.bin",
+    "/v/public.json",
+    "/v/tokens/s2-4.json"
+   ]
+  },
+  {
+   "id": "honest-s3-0",
+   "kind": "honest",
+   "slot": 3,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s3-0.json",
+   "proof": "s3-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.463978368
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s3-0.bin",
+    "/v/public.json",
+    "/v/tokens/s3-0.json"
+   ]
+  },
+  {
+   "id": "honest-s3-1",
+   "kind": "honest",
+   "slot": 3,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s3-1.json",
+   "proof": "s3-1.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.356598797
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s3-1.bin",
+    "/v/public.json",
+    "/v/tokens/s3-1.json"
+   ]
+  },
+  {
+   "id": "honest-s3-2",
+   "kind": "honest",
+   "slot": 3,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s3-2.json",
+   "proof": "s3-2.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.070030993
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s3-2.bin",
+    "/v/public.json",
+    "/v/tokens/s3-2.json"
+   ]
+  },
+  {
+   "id": "honest-s3-3",
+   "kind": "honest",
+   "slot": 3,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s3-3.json",
+   "proof": "s3-3.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.8562193430000002
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s3-3.bin",
+    "/v/public.json",
+    "/v/tokens/s3-3.json"
+   ]
+  },
+  {
+   "id": "honest-s3-4",
+   "kind": "honest",
+   "slot": 3,
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s3-4.json",
+   "proof": "s3-4.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.5445984900000003
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s3-4.bin",
+    "/v/public.json",
+    "/v/tokens/s3-4.json"
+   ]
+  },
+  {
+   "id": "twin-C1-first0",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.420790369
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-first0",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 0,
+   "detail": {
+    "position": "first",
+    "index": 0
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-first0.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015204047,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-first0.json"
+   ]
+  },
+  {
+   "id": "twin-C1-first1",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.680964849
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-first1",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 1,
+   "detail": {
+    "position": "first",
+    "index": 0
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-first1.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015118913,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-first1.json"
+   ]
+  },
+  {
+   "id": "twin-C1-first2",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.107868561
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-first2",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 2,
+   "detail": {
+    "position": "first",
+    "index": 0
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-first2.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015266782,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-first2.json"
+   ]
+  },
+  {
+   "id": "twin-C1-last0",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.443080251
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-last0",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 0,
+   "detail": {
+    "position": "last",
+    "index": 511
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-last0.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.016017308,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-last0.json"
+   ]
+  },
+  {
+   "id": "twin-C1-last1",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.8771949
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-last1",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 1,
+   "detail": {
+    "position": "last",
+    "index": 511
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-last1.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.014753613,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-last1.json"
+   ]
+  },
+  {
+   "id": "twin-C1-last2",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.515394386
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-last2",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 2,
+   "detail": {
+    "position": "last",
+    "index": 511
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-last2.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015130002,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-last2.json"
+   ]
+  },
+  {
+   "id": "twin-C1-interior0",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.528417074
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-interior0",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 0,
+   "detail": {
+    "position": "interior",
+    "index": 139
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-interior0.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.01516682,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-interior0.json"
+   ]
+  },
+  {
+   "id": "twin-C1-interior1",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.296332805
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-interior1",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 1,
+   "detail": {
+    "position": "interior",
+    "index": 23
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-interior1.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.01496472,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-interior1.json"
+   ]
+  },
+  {
+   "id": "twin-C1-interior2",
+   "kind": "twin",
+   "control": "C1",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.442260011
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C1-interior2",
+   "kind": "trial",
+   "control": "C1",
+   "trial": 2,
+   "detail": {
+    "position": "interior",
+    "index": 108
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C1-interior2.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015242739,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C1-interior2.json"
+   ]
+  },
+  {
+   "id": "twin-C2-0",
+   "kind": "twin",
+   "control": "C2",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.496858263
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C2-0",
+   "kind": "trial",
+   "control": "C2",
+   "trial": 0,
+   "detail": {
+    "index": 165
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C2-0.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015702761,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C2-0.json"
+   ]
+  },
+  {
+   "id": "twin-C2-1",
+   "kind": "twin",
+   "control": "C2",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.518860035
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C2-1",
+   "kind": "trial",
+   "control": "C2",
+   "trial": 1,
+   "detail": {
+    "index": 424
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C2-1.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015426674,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C2-1.json"
+   ]
+  },
+  {
+   "id": "twin-C2-2",
+   "kind": "twin",
+   "control": "C2",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.200081899
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C2-2",
+   "kind": "trial",
+   "control": "C2",
+   "trial": 2,
+   "detail": {
+    "index": 189
+   },
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "C2-2.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015805738,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C2-2.json"
+   ]
+  },
+  {
+   "id": "twin-C3-0",
+   "kind": "twin",
+   "control": "C3",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 2.774992981
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C3-0",
+   "kind": "trial",
+   "control": "C3",
+   "trial": 0,
+   "detail": {
+    "root": "W'"
+   },
+   "root": "3d5f06ec98d20014959116220ddff6d2948643846c1590b079396926d447bf42",
+   "tokens": "C3-0.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.015359507,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C3-0.json"
+   ]
+  },
+  {
+   "id": "twin-C3-1",
+   "kind": "twin",
+   "control": "C3",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 3.608826876
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C3-1",
+   "kind": "trial",
+   "control": "C3",
+   "trial": 1,
+   "detail": {
+    "root": "W'"
+   },
+   "root": "3d5f06ec98d20014959116220ddff6d2948643846c1590b079396926d447bf42",
+   "tokens": "C3-1.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.014790129,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C3-1.json"
+   ]
+  },
+  {
+   "id": "twin-C3-2",
+   "kind": "twin",
+   "control": "C3",
+   "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+   "tokens": "s1-0.json",
+   "proof": "s1-0.bin",
+   "want": "accept",
+   "verdict": "accept",
+   "ok": true,
+   "out": {
+    "soundness_total_bits": 100.34844684108482,
+    "verdict": "accept",
+    "verify_s": 2.895472817
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/cgroup",
+    "/proc/self/maps",
+    "/sys/devices/system/cpu/online",
+    "/sys/fs/cgroup/cpu.max",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/s1-0.json"
+   ]
+  },
+  {
+   "id": "C3-2",
+   "kind": "trial",
+   "control": "C3",
+   "trial": 2,
+   "detail": {
+    "root": "W'"
+   },
+   "root": "3d5f06ec98d20014959116220ddff6d2948643846c1590b079396926d447bf42",
+   "tokens": "C3-2.json",
+   "proof": "s1-0.bin",
+   "want": "reject",
+   "verdict": "reject",
+   "ok": true,
+   "out": {
+    "verdict": "reject",
+    "verify_s": 0.014899828,
+    "why": "check failed: proof of work"
+   },
+   "opened": [
+    "/etc/ld.so.cache",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "/proc/self/maps",
+    "/v/proofs/s1-0.bin",
+    "/v/public.json",
+    "/v/tokens/C3-2.json"
+   ]
+  }
+ ]
+}

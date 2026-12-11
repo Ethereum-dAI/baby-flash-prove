@@ -1,0 +1,241 @@
+{
+ "control_seed": "0xa2545f4cd6a7c824",
+ "binary": "bfp-v7",
+ "public": "wrote ~/baby-flash-prove/runs/checks/v/public.json: params digest 57832199478dde050dca4f1ca2bb1e48394ed99b861bff1d15e69d2df614f579",
+ "root_W": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15",
+ "perturb": {
+  "index": 497289,
+  "new": -209,
+  "old": -210,
+  "tensor": "l0.Wq",
+  "weights_blake3_after": "9e208633f95d984525968d797bea036c3d61fe7dbddfcd57643b557d9f662153",
+  "weights_blake3_before": "85f4fba90f3ad6dd89de1e5e3084886cff3010dc6ee2704e41259e8f5f6a78b4"
+ },
+ "root_W_prime": "3d5f06ec98d20014959116220ddff6d2948643846c1590b079396926d447bf42",
+ "honest": [
+  {
+   "name": "s1-0",
+   "slot": 1,
+   "exit_code": 0,
+   "seconds": 87.32,
+   "out": {
+    "proof_file_bytes": 1011512,
+    "proof_payload_bytes": 1006128,
+    "prove_s": 81.246721657,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s1-1",
+   "slot": 1,
+   "exit_code": 0,
+   "seconds": 87.18,
+   "out": {
+    "proof_file_bytes": 1009352,
+    "proof_payload_bytes": 1003984,
+    "prove_s": 81.178616235,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s1-2",
+   "slot": 1,
+   "exit_code": 0,
+   "seconds": 88.09,
+   "out": {
+    "proof_file_bytes": 1010620,
+    "proof_payload_bytes": 1005232,
+    "prove_s": 81.90248018,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s1-3",
+   "slot": 1,
+   "exit_code": 0,
+   "seconds": 87.71,
+   "out": {
+    "proof_file_bytes": 1008724,
+    "proof_payload_bytes": 1003344,
+    "prove_s": 81.573367149,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s1-4",
+   "slot": 1,
+   "exit_code": 0,
+   "seconds": 87.47,
+   "out": {
+    "proof_file_bytes": 1010592,
+    "proof_payload_bytes": 1005232,
+    "prove_s": 81.342989735,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s2-0",
+   "slot": 2,
+   "exit_code": 0,
+   "seconds": 88.06,
+   "out": {
+    "proof_file_bytes": 1009248,
+    "proof_payload_bytes": 1003856,
+    "prove_s": 81.922082093,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s2-1",
+   "slot": 2,
+   "exit_code": 0,
+   "seconds": 87.79,
+   "out": {
+    "proof_file_bytes": 1008876,
+    "proof_payload_bytes": 1003472,
+    "prove_s": 81.585069732,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s2-2",
+   "slot": 2,
+   "exit_code": 0,
+   "seconds": 87.57,
+   "out": {
+    "proof_file_bytes": 1011928,
+    "proof_payload_bytes": 1006544,
+    "prove_s": 81.369380091,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s2-3",
+   "slot": 2,
+   "exit_code": 0,
+   "seconds": 87.55,
+   "out": {
+    "proof_file_bytes": 1011536,
+    "proof_payload_bytes": 1006160,
+    "prove_s": 81.427308222,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s2-4",
+   "slot": 2,
+   "exit_code": 0,
+   "seconds": 87.38,
+   "out": {
+    "proof_file_bytes": 1009280,
+    "proof_payload_bytes": 1003888,
+    "prove_s": 81.233102525,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s3-0",
+   "slot": 3,
+   "exit_code": 0,
+   "seconds": 87.2,
+   "out": {
+    "proof_file_bytes": 1009732,
+    "proof_payload_bytes": 1004336,
+    "prove_s": 81.013707522,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s3-1",
+   "slot": 3,
+   "exit_code": 0,
+   "seconds": 121.65,
+   "out": {
+    "proof_file_bytes": 1008240,
+    "proof_payload_bytes": 1002864,
+    "prove_s": 115.494460481,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s3-2",
+   "slot": 3,
+   "exit_code": 0,
+   "seconds": 131.97,
+   "out": {
+    "proof_file_bytes": 1010732,
+    "proof_payload_bytes": 1005328,
+    "prove_s": 124.513702695,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s3-3",
+   "slot": 3,
+   "exit_code": 0,
+   "seconds": 131.99,
+   "out": {
+    "proof_file_bytes": 1005304,
+    "proof_payload_bytes": 999952,
+    "prove_s": 124.296272534,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  },
+  {
+   "name": "s3-4",
+   "slot": 3,
+   "exit_code": 0,
+   "seconds": 132.17,
+   "out": {
+    "proof_file_bytes": 1009916,
+    "proof_payload_bytes": 1004528,
+    "prove_s": 124.641679995,
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   }
+  }
+ ],
+ "P1": [
+  {
+   "trial": 0,
+   "exit_code": 3,
+   "seconds": 51.26,
+   "out": {
+    "prove_s": 42.352173484,
+    "refused": "prover failed its own check: check failed: sumcheck round 0",
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   },
+   "last_lines": [
+    "{\"prove_s\":42.352173484,\"refused\":\"prover failed its own check: check failed: sumcheck round 0\",\"root\":\"c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15\"}",
+    "pcs: Cfg { rows: 2, rate: 2, a0: 3, a: 4, fin: 9, q: 120, pow: 20, grind: 12 }; query bits 101.4 = 120 x 0.678 + 20 proof of work"
+   ]
+  },
+  {
+   "trial": 1,
+   "exit_code": 3,
+   "seconds": 50.96,
+   "out": {
+    "prove_s": 42.095384476,
+    "refused": "prover failed its own check: check failed: sumcheck round 0",
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   },
+   "last_lines": [
+    "{\"prove_s\":42.095384476,\"refused\":\"prover failed its own check: check failed: sumcheck round 0\",\"root\":\"c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15\"}",
+    "pcs: Cfg { rows: 2, rate: 2, a0: 3, a: 4, fin: 9, q: 120, pow: 20, grind: 12 }; query bits 101.4 = 120 x 0.678 + 20 proof of work"
+   ]
+  },
+  {
+   "trial": 2,
+   "exit_code": 3,
+   "seconds": 51.03,
+   "out": {
+    "prove_s": 42.229947796,
+    "refused": "prover failed its own check: check failed: sumcheck round 0",
+    "root": "c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15"
+   },
+   "last_lines": [
+    "{\"prove_s\":42.229947796,\"refused\":\"prover failed its own check: check failed: sumcheck round 0\",\"root\":\"c38ea680d52200ed35240076a42e950442e663f9bd9efc209145503108de8e15\"}",
+    "pcs: Cfg { rows: 2, rate: 2, a0: 3, a: 4, fin: 9, q: 120, pow: 20, grind: 12 }; query bits 101.4 = 120 x 0.678 + 20 proof of work"
+   ]
+  }
+ ]
+}
