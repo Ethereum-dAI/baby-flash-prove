@@ -20,6 +20,23 @@ proof. It needs no weights and no GPU.
 
 ## How it works, in four steps
 
+```mermaid
+flowchart LR
+  W["Weights fingerprint<br/>(Merkle root, published once)"]
+  T["Prompt + reply<br/>512 + 512 tokens"]
+  subgraph P["Prover: GPU host, about 80 s"]
+    direction LR
+    P1["1. Run the<br/>integer model"] --> P2["2. Seal every number<br/>(~2 billion values)"] --> P3["3. Check the arithmetic<br/>at random points"] --> P4["4. Open the seals<br/>(folds + 120 spot checks)"]
+  end
+  W --> P1
+  T --> P1
+  P4 --> PR["Proof<br/>~1 MB"]
+  PR --> V{"Verifier<br/>any CPU, 0.07 s"}
+  W -. "from its own trusted record" .-> V
+  T -. "from its own trusted record" .-> V
+  V --> R["accept / reject"]
+```
+
 1. **An integer GPT-2.** Floating-point GPT-2 is rewritten to use whole numbers only: 13-bit
    weights, 16-bit activations, and lookup tables for the softmax exponential and GELU. Every step is
    then exact arithmetic a proof can pin down. The copy agrees with fp32 GPT-2's top token at
@@ -37,6 +54,20 @@ The random points come from hashing everything sealed so far (Fiat–Shamir), wi
 front of the challenges so re-rolling them is expensive.
 
 ## How the verifier checks a proof
+
+Where each tampered proof from our GPT-2 runs was rejected (✗):
+
+```mermaid
+flowchart LR
+  S1["1. Replay<br/>hashes + proof of work"] --> S2["2. Layer equations<br/>sumcheck"] --> S3["3. Value ranges<br/>limbs"] --> S4["4. Lookups<br/>exp, GELU, ranges"] --> S5["5. Open the seals<br/>folds + spot checks"] --> S6["6. Bound<br/>≥ 100 bits"] --> OK(["accept"])
+  S1 -.-> X1["✗ changed reply token<br/>✗ changed prompt token<br/>✗ other weights root"]
+  S2 -.-> X2["✗ changed proof message<br/>✗ changed softmax value"]
+  S4 -.-> X4["✗ reply token not the arg-max"]
+  S5 -.-> X5["✗ weights differ from<br/>the commitment"]
+  S6 -.-> X6["✗ grinding off: 94.7 bits"]
+  classDef bad fill:#f8e1e1,stroke:#c23a3a,color:#1b1b19
+  class X1,X2,X4,X5,X6 bad
+```
 
 | Step | What it checks | Tampered proofs from our GPT-2 runs rejected here |
 |---|---|---|
