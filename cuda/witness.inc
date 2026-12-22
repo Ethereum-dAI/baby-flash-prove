@@ -106,7 +106,7 @@ extern "C" int g_mixed(const u64* ex, const u64* v, E* out, int tb, int db, int 
 // ------------------------------------------------------------------ witness. Conditions that make
 // the integer model undefined add to `bad`; the caller refuses the request if it is not 0.
 
-static u32* d_bad = nullptr;
+static thread_local u32* d_bad = nullptr;
 extern "C" int g_bad_reset() { if (!d_bad) CK(cudaMalloc(&d_bad, 4)); CK(cudaMemsetAsync(d_bad, 0, 4)); return 0; }
 extern "C" int g_bad(u32* out) { CK(cudaMemcpy(out, d_bad, 4, cudaMemcpyDeviceToHost)); return 0; }
 #define BAD(c) do { if (c) atomicAdd(bad, 1u); } while (0)
@@ -188,7 +188,7 @@ __global__ void k_rq(const double* acc, const u64* b, u64* y, u64* r, u64 n, int
     y[i] = of_i(q);
     r[i] = of_i(t - (q << k));
 }
-static cublasHandle_t blas() { static cublasHandle_t h = nullptr; if (!h) cublasCreate(&h); return h; }
+static cublasHandle_t blas() { static thread_local cublasHandle_t h = nullptr; if (!h) cublasCreate(&h); return h; }
 #define CB(x) do { cublasStatus_t e_ = (x); if (e_ != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "cublas: %d at %s:%d\n", (int)e_, __FILE__, __LINE__); return 1; } } while (0)
 // y = rq(a W + b, k), r its remainder. a: 2^tb x 2^kb, W: 2^kb x 2^nb. Exact in f64: the caller
 // checks 2^kb max|a| max|W| < 2^53, so every partial sum is an exact integer.

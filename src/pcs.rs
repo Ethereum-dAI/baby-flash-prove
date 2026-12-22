@@ -150,7 +150,29 @@ pub struct Dev {
 
 /// Whether a commitment of 2^n values goes to the GPU (small ones, as in tests, stay on the CPU).
 pub fn on_gpu(n: usize) -> bool {
-    cfg!(feature = "cuda") && crate::mech::get().gpu && layout(n).0 == 2 && layout(n).1 >= 12 && groups(layout(n).1).0[0] >= 1
+    crate::mech::get().gpu && gpu_blocker(n).is_none()
+}
+
+/// Why a commitment of 2^n values cannot go to the GPU, if it cannot.
+pub fn gpu_blocker(n: usize) -> Option<&'static str> {
+    let (rb, cb) = layout(n);
+    if !cfg!(feature = "cuda") {
+        Some("this build has no --features cuda")
+    } else if cb < 12 {
+        Some("small commitments stay on the CPU")
+    } else if rb != 2 {
+        Some("the GPU commitment needs BFP_ROWS=2")
+    } else if !leaf_fits(rb, groups(cb).0[0]) {
+        Some("the GPU commitment needs BFP_A0 from 1 to 5")
+    } else {
+        None
+    }
+}
+
+/// Whether the GPU Merkle tree takes leaves of 2^(rbits + a) words (8 to 128, a multiple of 8).
+pub fn leaf_fits(rbits: usize, a: usize) -> bool {
+    let w = 1usize << (rbits + a);
+    w % 8 == 0 && w <= 128
 }
 
 impl Committed {
@@ -164,13 +186,23 @@ impl Committed {
 }
 
 pub fn commit(data: &[F], nbits: usize) -> Committed {
+    commit_on(data, nbits, on_gpu(nbits))
+}
+
+/// `commit` on the CPU whatever BFP_GPU says: the opening by `prove_or_verify` reads its codeword.
+pub fn commit_cpu(data: &[F], nbits: usize) -> Committed {
+    commit_on(data, nbits, false)
+}
+
+fn commit_on(data: &[F], nbits: usize, gpu: bool) -> Committed {
+    let _ = gpu;
     assert_eq!(data.len(), 1 << nbits);
     let (rb, cb) = layout(nbits);
     let lb = cb + cfg().rate;
     let (r, c, l) = (1usize << rb, 1usize << cb, 1usize << lb);
     let t0 = std::time::Instant::now();
     #[cfg(feature = "cuda")]
-    if on_gpu(nbits) {
+    if gpu {
         let d = crate::gpu::Buf::from(data);
         crate::gpu::sync();
         let up = t0.elapsed().as_secs_f64();
@@ -488,7 +520,7 @@ pub fn prove_dev(ch: &mut Chan, n: usize, mut claim: E, mut w: crate::gpu::Buf<E
         if gi + 1 < grp.len() {
             let (cbits, a) = (cb - var, grp[gi + 1]);
             let lb = cbits + cf.rate;
-            let root = if lb >= 12 && (2usize << a) % 8 == 0 {
+            let root = if lb >= 12 && leaf_fits(1, a) {
                 let cw = gpu::encode_e(&pe, cbits, lb);
                 let t = gpu::tree(&cw, 1, lb, a);
                 let root = t.get(t.n - 1, 1)[0];
@@ -736,6 +768,7 @@ pub fn prove_or_verify(
     let chains: Vec<Vec<usize>> = idx.iter().map(|&t0| query_chain(t0, &counts)).collect();
     let uniq: Vec<Vec<usize>> = (0..grp.len()).map(|j| sorted_unique(chains.iter().map(|c| c[j]))).collect();
     if let Some(cm) = cm {
+        assert!(!cm.cw.is_empty(), "a commitment held on the GPU is opened by prove_dev, not here");
         op.fin = fin;
         tms.push(("final rounds", tm0.elapsed().as_secs_f64()));
         for &t0 in &uniq[0] {
@@ -761,7 +794,7 @@ pub fn prove_or_verify(
     }
     // verifier: the multiproofs, then every query through the layers
     let o = op_in.unwrap();
-    check(o.l0.len() == uniq[0].len() && o.ls.len() + 1 == grp.len() && o.sibs.len() == grp.len(), "pcs: opening shape")?;
+    check(o.l0.len() == uniq[0].len() && o.ls.len() + 1 == grp.len() && o.sibs.len() == grp.len() && o.roots.len() + 1 == grp.len(), "pcs: opening shape")?;
     let mut nodes = vec![];
     for (v, &t) in o.l0.iter().zip(&uniq[0]) {
         check(v.len() == r << grp[0], "pcs: layer-0 leaf size")?;
@@ -818,7 +851,7 @@ mod tests {
     use crate::mle::eval_f;
     fn run(n: usize, tamper: impl Fn(&mut Opening)) -> Res<()> {
         let data: Vec<F> = (0..1u64 << n).map(|i| F::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
-        let cm = commit(&data, n);
+        let cm = commit_cpu(&data, n);
         let pt: Vec<E> = (0..n as u64).map(|i| E(F(i + 9), F(3 * i + 1))).collect();
         let val = eval_f(&data, &pt);
         let mut p = Chan::new(true, vec![]);
@@ -834,6 +867,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn gpu_grind_is_the_smallest_nonce() {
+        let _l = crate::sumcheck::test_lock();
         for b in [1u8, 7, 200] {
             let st = [b; 32];
             let ok = |n: u64| {
@@ -842,6 +876,27 @@ mod tests {
             };
             assert_eq!(crate::gpu::grind(&st, 18), (0u64..).find(|&n| ok(n)).unwrap());
         }
+    }
+
+    #[test]
+    fn leaves_the_gpu_tree_takes() {
+        assert!(leaf_fits(2, 1) && leaf_fits(2, 5) && leaf_fits(1, 2) && leaf_fits(1, 6));
+        assert!(!leaf_fits(2, 0) && !leaf_fits(2, 6) && !leaf_fits(1, 1) && !leaf_fits(1, 7));
+    }
+
+    /// Commitments from many threads at once equal the same commitments made one at a time.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gpu_commits_from_many_threads() {
+        use rayon::prelude::*;
+        let _l = crate::sumcheck::test_lock();
+        if !on_gpu(17) {
+            return;
+        }
+        let data: Vec<Vec<F>> = (0..8u64).map(|s| (0..1u64 << 17).map(|i| F::new((i ^ s).wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect()).collect();
+        let one: Vec<H> = data.iter().map(|d| commit(d, 17).root()).collect();
+        let many: Vec<H> = data.par_iter().map(|d| commit(d, 17).root()).collect();
+        assert_eq!(one, many);
     }
 
     /// Same root, messages and opening from the GPU and the CPU prover.
@@ -853,7 +908,7 @@ mod tests {
             let data: Vec<F> = (0..1u64 << n).map(|i| F::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
             let pt: Vec<E> = (0..n as u64).map(|i| E(F(i + 9), F(3 * i + 1))).collect();
             let val = eval_f(&data, &pt);
-            let cm = commit(&data, n);
+            let cm = commit_cpu(&data, n);
             let mut a = Chan::new(true, vec![]);
             let (ra, fa, pa, oa) = prove_or_verify(&mut a, n, val, Some((eq_table(&pt), &data, &cm)), &cm.root(), None).unwrap();
             let dev = commit_dev(crate::gpu::Buf::from(&data), n);

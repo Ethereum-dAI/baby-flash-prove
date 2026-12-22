@@ -36,8 +36,9 @@ extern "C" int g_put(void* d, const void* h, u64 bytes) { CK(cudaMemcpy(d, h, by
 extern "C" int g_sync() { CK(cudaDeviceSynchronize()); CK(cudaGetLastError()); return 0; }
 
 // small arrays passed to kernels: a ring in device memory, written in stream order
-static char* ring = nullptr;
-static u64 ring_at = 0;
+// per host thread: GPU calls may come from several threads at once
+static thread_local char* ring = nullptr;
+static thread_local u64 ring_at = 0;
 static const u64 RING = 64ULL << 20;
 static void* scratch(const void* h, u64 bytes) {
     if (!ring && cudaMalloc((void**)&ring, RING) != cudaSuccess) return nullptr;
@@ -58,8 +59,8 @@ static void ring_need(u64 bytes) { if (ring_at + bytes > RING) { cudaDeviceSynch
 
 #define NB 1024
 #define MAXK 6
-static E* d_sum = nullptr;
-static E* h_sum = nullptr;
+static thread_local E* d_sum = nullptr;
+static thread_local E* h_sum = nullptr;
 static int sum_init() {
     if (!d_sum) { CK(cudaMalloc(&d_sum, NB * MAXK * sizeof(E))); CK(cudaMallocHost(&h_sum, NB * MAXK * sizeof(E))); }
     return 0;

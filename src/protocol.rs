@@ -10,7 +10,7 @@ use crate::ctx::*;
 use crate::field::{E, F};
 use crate::model::Model;
 use crate::pcs::{self, Committed, Opening};
-use crate::sumcheck::{Chan, Res};
+use crate::sumcheck::{Chan, Res, check};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -72,6 +72,13 @@ fn start(ch: &mut Chan, m: &Model, wroot: &[u8; 32], toks: &[usize]) {
 pub struct Timings(pub Vec<(String, f64)>);
 
 pub fn prove(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Result<(Proof, Timings, WeightCommitment), String> {
+    check_window(m, toks)?;
+    if crate::mech::get().gpu {
+        if let Some(why) = pcs::gpu_blocker(sp.nbits[W1]).filter(|w| !w.starts_with("small")) {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("warning: BFP_GPU=1, but the CPU prover runs: {why}"));
+        }
+    }
     #[cfg(feature = "cuda")]
     if wc.cm.dev.is_some() && pcs::on_gpu(sp.nbits[W1]) && !crate::sumcheck::lenient() {
         return prove_gpu(m, sp, wc, toks);
@@ -79,13 +86,35 @@ pub fn prove(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Resu
     prove_with(m, sp, wc, toks, |_| {})
 }
 
-/// The model's weights are the committed ones, and small enough for exact f64 matmuls.
-#[cfg(feature = "cuda")]
-fn weights_match(m: &Model, sp: &Spec, data: &[F]) -> bool {
-    sp.tensors.par_iter().filter(|d| d.commit == WT).all(|d| {
+/// A window is T tokens, each a real vocabulary id. Ids are bound only through their low v_bits
+/// bits, so a larger id must be refused here, by prover and verifier alike.
+pub fn check_window(m: &Model, toks: &[usize]) -> Res<()> {
+    let c = &m.cfg;
+    check(toks.len() == c.t(), &format!("the window has {} tokens, not {}", toks.len(), c.t()))?;
+    match toks.iter().position(|&t| t >= c.v_real) {
+        Some(i) => Err(format!("token {} at position {i} is not below the vocabulary size {}", toks[i], c.v_real)),
+        None => Ok(()),
+    }
+}
+
+/// The matrices whose products the GPU computes in f64; their entries must stay under 2^24.
+fn f64_matrix(name: &str) -> bool {
+    matches!(name.rsplit('.').next(), Some("Wq" | "Wk" | "Wv" | "Wo" | "Wf" | "Wp" | "Wh"))
+}
+
+/// The model's weights are the committed ones, and the matrices are small enough for the GPU's
+/// exact f64 products. Biases and embeddings are added as integers and have no such bound.
+pub(crate) fn weights_match(m: &Model, sp: &Spec, data: &[F]) -> Res<()> {
+    let same = sp.tensors.par_iter().filter(|d| d.commit == WT).all(|d| {
         let w = &m.w[&d.name];
-        w.len() == 1 << d.bits && w.par_chunks(1 << 16).zip(data[d.off..d.off + w.len()].par_chunks(1 << 16)).all(|(a, b)| a.iter().zip(b).all(|(&x, y)| F::from_i64(x) == *y && x.unsigned_abs() < 1 << 24))
-    })
+        w.len() == 1 << d.bits && w.par_chunks(1 << 16).zip(data[d.off..d.off + w.len()].par_chunks(1 << 16)).all(|(a, b)| a.iter().zip(b).all(|(&x, y)| F::from_i64(x) == *y))
+    });
+    check(same, "the model's weights are not the committed ones")?;
+    for d in sp.tensors.iter().filter(|d| d.commit == WT && f64_matrix(&d.name)) {
+        let top = m.w[&d.name].par_iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+        check(top < 1 << 24, &format!("{} has an entry of 2^{:.2}; the GPU prover needs matrix entries under 2^24 (the CPU prover has no such limit)", d.name, (top as f64).log2()))?;
+    }
+    Ok(())
 }
 
 /// The whole prover on the GPU: the same proof as `prove_with`, byte for byte.
@@ -94,7 +123,7 @@ fn prove_gpu(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Resu
     let t = Instant::now();
     // the GPU computes with the committed weights; the CPU meanwhile checks that they are the
     // model's, so a prover handed other weights refuses instead of proving the committed model
-    let (r, same) = std::thread::scope(|s| {
+    let (r, same): (Result<_, String>, Res<()>) = std::thread::scope(|s| {
         let h = s.spawn(|| weights_match(m, sp, &wc.data));
         let r = crate::gpu::witness(m, sp, &wc.cm.dev.as_ref().unwrap().data, toks).map(|(w1, vt)| {
             let t_wit = t.elapsed().as_secs_f64();
@@ -102,9 +131,7 @@ fn prove_gpu(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Resu
         });
         (r, h.join().unwrap())
     });
-    if !same {
-        return Err("prover failed its own check: the model's weights are not the committed ones (or exceed 24 bits)".into());
-    }
+    same.map_err(|e| format!("prover failed its own check: {e}"))?;
     let (c1, vt, t_wit) = r?;
     let tm = vec![("witness".to_string(), t_wit), ("commit: witness (W1)".to_string(), t.elapsed().as_secs_f64() - t_wit)];
     let root = wc.root;
@@ -217,6 +244,8 @@ pub fn verify_tally(m: &Model, sp: &Spec, wroot: &[u8; 32], toks: &[usize], proo
     if crate::sumcheck::lenient() {
         return Err("refused: the test-only LENIENT switch is on".into());
     }
+    check_window(m, toks)?;
+    check(proof.openings.len() == 2, "proof has the wrong number of openings")?;
     let mut ch = Chan::new(false, proof.msgs.clone());
     start(&mut ch, m, wroot, toks);
     ch.tr.absorb_bytes(&proof.root);
@@ -338,6 +367,67 @@ mod doctored {
             let (proof, _, _) = r.expect("lenient prover");
             assert!(verify(&c.m, &c.sp, &c.root, &toks, &proof).is_err(), "reply position {p}");
         }
+    }
+
+    /// A window of the wrong length, or an id past the vocabulary, is refused by the verifier
+    /// (ids are bound only through their low bits, so id + 2^v_bits would alias id) and by the prover.
+    #[test]
+    fn malformed_windows_are_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let (p, _, _) = prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap();
+        let (vr, alias) = (c.m.cfg.v_real, 1usize << c.m.cfg.v_bits);
+        let mut bad: Vec<Vec<usize>> = vec![c.toks[1..].to_vec(), [c.toks.clone(), vec![0]].concat()];
+        for p in [1, c.m.cfg.prompt, c.toks.len() - 1] {
+            for t in [vr, c.toks[p] + alias] {
+                let mut w = c.toks.clone();
+                w[p] = t;
+                bad.push(w);
+            }
+        }
+        for w in &bad {
+            let e = verify(&c.m, &c.sp, &c.root, w, &p).unwrap_err();
+            assert!(e.contains("window has") || e.contains("vocabulary size"), "{e}");
+            let e = prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), w).err().expect("prover refuses");
+            assert!(e.contains("window has") || e.contains("vocabulary size"), "{e}");
+        }
+    }
+
+    /// An accepted proof with an extra opening, or an extra root in an opening, is refused.
+    #[test]
+    fn padded_proofs_are_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let (p, _, _) = prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap();
+        let mut more = Proof { root: p.root, msgs: p.msgs.clone(), openings: p.openings.clone() };
+        more.openings.push(p.openings[0].clone());
+        assert!(verify(&c.m, &c.sp, &c.root, &c.toks, &more).is_err());
+        for k in 0..2 {
+            let mut q = crate::io::decode(&crate::io::encode(&p)).unwrap();
+            q.openings[k].roots.push([7; 32]);
+            assert!(verify(&c.m, &c.sp, &c.root, &c.toks, &q).is_err(), "opening {k}");
+        }
+    }
+
+    /// The prover's weights check: other weights are refused; large biases are fine; matrix entries
+    /// at 2^24 or more are refused (the GPU's f64 products would not be exact).
+    #[test]
+    fn weights_check() {
+        let c = case();
+        let wc = commit_weights(&c.m, &c.sp);
+        weights_match(&c.m, &c.sp, &wc.data).unwrap();
+        let with = |name: &str, v: i64| {
+            let mut m = Model { cfg: c.m.cfg.clone(), shifts: c.m.shifts.clone(), w: c.m.w.clone(), ex: c.m.ex.clone(), gt: c.m.gt.clone() };
+            m.w.get_mut(name).unwrap()[0] = v;
+            let data = commit_weights(&m, &c.sp).data;
+            (m, data)
+        };
+        let (m, data) = with("l0.bv", 1 << 25);
+        weights_match(&m, &c.sp, &data).unwrap();
+        let (m, data) = with("l0.Wv", 1 << 24);
+        assert!(weights_match(&m, &c.sp, &data).unwrap_err().contains("2^24"));
+        let (m, _) = with("l0.Wv", c.m.w["l0.Wv"][0] + 1);
+        assert!(weights_match(&m, &c.sp, &wc.data).unwrap_err().contains("not the committed"));
     }
 
     /// The hole in v6: an upper limb holding a fraction mod p (here h + 1/2), with the lowest limb

@@ -79,7 +79,8 @@ pub struct Buf<T> {
     pub n: usize,
     _t: PhantomData<T>,
 }
-// SAFETY: a device pointer; the runtime calls are thread-safe and Buf is not shared for writing
+// SAFETY: a device pointer; the runtime calls are thread-safe, the C++ side keeps its scratch
+// state per thread, and Buf is not shared for writing
 unsafe impl<T> Send for Buf<T> {}
 unsafe impl<T> Sync for Buf<T> {}
 
@@ -354,6 +355,8 @@ pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks
     use crate::ctx::{LimbSrc, RANGE, RB, VT, View, W1, device_src};
     let c = &m.cfg;
     let (tb, db, fb, hb) = (c.t_bits, c.d_bits, c.f_bits, c.h_bits());
+    // the kernels read 2^tb token ids and index the embedding by them
+    crate::protocol::check_window(m, toks)?;
     let w1 = Buf::<F>::new(sp.size(W1));
     let vt = Buf::<F>::new(sp.size(VT));
     zero(&w1);
