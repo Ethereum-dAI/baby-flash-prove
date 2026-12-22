@@ -24,7 +24,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 C = os.path.join(ROOT, "runs", "checks")
 CALIB = os.path.join(ROOT, "runs", "calib")
-BIN = os.path.join(ROOT, "bfp-v7")  # the CUDA build (prover)
+BIN = os.environ.get("BFP_BIN", os.path.join(ROOT, "target", "release", "bfp"))  # the CUDA build (prover)
 CPU_BIN = os.path.join(ROOT, "target-cpu", "release", "bfp")  # the CPU build (verifier)
 VOCAB = 50257
 TRIALS = 3
@@ -96,7 +96,7 @@ def prove():
     tok = os.path.join(C, "v", "tokens", "s1-0.json")
     for k in range(TRIALS):
         pf = os.path.join(C, "v", "proofs", f"P1-{k}.bin")
-        code, out, err, secs = sh([os.path.join(ROOT, "bfp-v7"), "prove-file", os.path.join(C, "wprime"), tok, pf, "--commit-dir", CALIB], gpu)
+        code, out, err, secs = sh([BIN, "prove-file", os.path.join(C, "wprime"), tok, pf, "--commit-dir", CALIB], gpu)
         r = {"trial": k, "exit_code": code, "seconds": round(secs, 2), "out": last_json(out), "last_lines": (out + err).splitlines()[-3:]}
         rec["P1"].append(r)
         print(json.dumps(r), flush=True)
