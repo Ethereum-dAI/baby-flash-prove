@@ -58,11 +58,8 @@ fn unhex(s: &str) -> [u8; 32] {
     v.try_into().unwrap()
 }
 
-/// {"prompt": [...512], "reply": [...512]}
-fn read_tokens(path: &str) -> Vec<usize> {
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let g = |k: &str| -> Vec<usize> { v[k].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect() };
-    [g("prompt"), g("reply")].concat()
+fn read_tokens(path: &str, c: &model::Cfg) -> Result<Vec<usize>, String> {
+    std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| bfp::io::window(&s, c))
 }
 
 fn secs(t: Instant) -> f64 {
@@ -267,7 +264,10 @@ fn main() {
             // --commit-dir (default CALIB), prove with the weights of CALIB
             let m = model::load_gpt2(&a[2]);
             let sp = spec(&m);
-            let toks = read_tokens(&a[3]);
+            let toks = read_tokens(&a[3], &m.cfg).unwrap_or_else(|e| {
+                println!("{}", serde_json::json!({"refused": e}));
+                std::process::exit(3)
+            });
             let wc = match flag("--commit-dir") {
                 Some(d) => protocol::commit_weights(&model::load_gpt2(&d), &sp),
                 None => protocol::commit_weights(&m, &sp),
@@ -297,9 +297,12 @@ fn main() {
             let m = bfp::io::load_public(&a[2]);
             let sp = spec(&m);
             let root = unhex(&a[3]);
-            let toks = read_tokens(&a[4]);
+            let toks = read_tokens(&a[4], &m.cfg);
             let t = Instant::now();
-            let r = std::fs::read(&a[5]).map_err(|e| e.to_string()).and_then(|b| bfp::io::decode(&b)).and_then(|p| protocol::verify_tally(&m, &sp, &root, &toks, &p));
+            let r = toks.and_then(|toks| {
+                let b = std::fs::read(&a[5]).map_err(|e| e.to_string())?;
+                protocol::verify_tally(&m, &sp, &root, &toks, &bfp::io::decode(&b)?)
+            });
             match r {
                 Ok(tl) => println!("{}", serde_json::json!({"verdict": "accept", "verify_s": secs(t), "soundness_total_bits": tl.total})),
                 Err(e) => {

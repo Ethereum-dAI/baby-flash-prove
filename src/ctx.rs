@@ -268,6 +268,9 @@ impl Spec {
     /// minus the other limbs, so only the upper limbs are committed.
     pub fn limbs(&mut self, name: &str, src: LimbSrc, bits: usize, space: usize, shape: Shape, pad: F) -> Vec<usize> {
         let m = bits.div_ceil(RB);
+        // `check_limbs` takes one claim on the source, and a folded tensor has one per part
+        let folded = matches!((&src, shape), (LimbSrc::Lin(_), Shape::Fold { .. }));
+        assert!(!folded || m == 1, "{name}: a {bits}-bit range on a folded tensor; at most {RB} bits are supported (a softmax shift ks above {RB} needs a recalibration)");
         let pad = if shape == FULL { 0 } else { pad.to_i64() };
         assert!(pad >= 0 && pad < 1 << bits, "padding of {name}");
         let mut ids = vec![];

@@ -507,6 +507,7 @@ mod doctored {
     /// at 2^24 or more are refused (the GPU's f64 products would not be exact).
     #[test]
     fn weights_check() {
+        let _l = crate::sumcheck::test_lock();
         let c = case();
         let wc = commit_weights(&c.m, &c.sp);
         weights_match(&c.m, &c.sp, &wc.data).unwrap();
