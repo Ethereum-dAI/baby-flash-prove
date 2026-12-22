@@ -64,6 +64,10 @@ impl Transcript {
             return 0;
         }
         let s = self.peek();
+        #[cfg(feature = "cuda")]
+        if crate::mech::get().gpu && bits >= 16 {
+            return crate::gpu::grind(&s, bits);
+        }
         (0u64..u64::MAX).into_par_iter().find_first(|&n| Self::pow_ok(&s, bits, n)).unwrap()
     }
     /// Both sides: check the nonce against the current state, then absorb it.

@@ -5,7 +5,7 @@
 //! prompt + 2^chk_bits - 1 is the integer model's first arg-max at the position before it, in one
 //! forward pass over the window.
 
-use crate::circuit::{Pub, constraints, spec};
+use crate::circuit::{Pub, constraints};
 use crate::ctx::*;
 use crate::field::{E, F};
 use crate::model::Model;
@@ -15,14 +15,14 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 pub struct Proof {
-    pub roots: [[u8; 32]; 2],
+    pub root: [u8; 32],
     pub msgs: Vec<E>,
     pub openings: Vec<Opening>,
 }
 
 impl Proof {
     pub fn bytes(&self) -> usize {
-        64 + self.msgs.len() * 16 + self.openings.iter().map(|o| o.bytes()).sum::<usize>()
+        32 + self.msgs.len() * 16 + self.openings.iter().map(|o| o.bytes()).sum::<usize>()
     }
 }
 
@@ -72,7 +72,44 @@ fn start(ch: &mut Chan, m: &Model, wroot: &[u8; 32], toks: &[usize]) {
 pub struct Timings(pub Vec<(String, f64)>);
 
 pub fn prove(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Result<(Proof, Timings, WeightCommitment), String> {
+    #[cfg(feature = "cuda")]
+    if wc.cm.dev.is_some() && pcs::on_gpu(sp.nbits[W1]) && !crate::sumcheck::lenient() {
+        return prove_gpu(m, sp, wc, toks);
+    }
     prove_with(m, sp, wc, toks, |_| {})
+}
+
+/// The model's weights are the committed ones, and small enough for exact f64 matmuls.
+#[cfg(feature = "cuda")]
+fn weights_match(m: &Model, sp: &Spec, data: &[F]) -> bool {
+    sp.tensors.par_iter().filter(|d| d.commit == WT).all(|d| {
+        let w = &m.w[&d.name];
+        w.len() == 1 << d.bits && w.par_chunks(1 << 16).zip(data[d.off..d.off + w.len()].par_chunks(1 << 16)).all(|(a, b)| a.iter().zip(b).all(|(&x, y)| F::from_i64(x) == *y && x.unsigned_abs() < 1 << 24))
+    })
+}
+
+/// The whole prover on the GPU: the same proof as `prove_with`, byte for byte.
+#[cfg(feature = "cuda")]
+fn prove_gpu(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Result<(Proof, Timings, WeightCommitment), String> {
+    let t = Instant::now();
+    // the GPU computes with the committed weights; the CPU meanwhile checks that they are the
+    // model's, so a prover handed other weights refuses instead of proving the committed model
+    let (r, same) = std::thread::scope(|s| {
+        let h = s.spawn(|| weights_match(m, sp, &wc.data));
+        let r = crate::gpu::witness(m, sp, &wc.cm.dev.as_ref().unwrap().data, toks).map(|(w1, vt)| {
+            let t_wit = t.elapsed().as_secs_f64();
+            (pcs::commit_buf(w1, sp.nbits[W1]), vt, t_wit)
+        });
+        (r, h.join().unwrap())
+    });
+    if !same {
+        return Err("prover failed its own check: the model's weights are not the committed ones (or exceed 24 bits)".into());
+    }
+    let (c1, vt, t_wit) = r?;
+    let tm = vec![("witness".to_string(), t_wit), ("commit: witness (W1)".to_string(), t.elapsed().as_secs_f64() - t_wit)];
+    let root = wc.root;
+    let data = Data { cv: [wc.data, vec![], vec![]], cm: [Some(wc.cm), Some(c1), None], vt: Some(vt) };
+    prove_committed(m, sp, data, root, toks, tm)
 }
 
 /// `tamper` edits the witness before it is committed (cheating-prover tests only).
@@ -82,6 +119,20 @@ pub fn prove_with(
     wc: WeightCommitment,
     toks: &[usize],
     tamper: impl FnOnce(&mut crate::model::Tensors),
+) -> Result<(Proof, Timings, WeightCommitment), String> {
+    prove_doctored(m, sp, wc, toks, tamper, |_| {}, |_| {})
+}
+
+/// `prove_with`, and `doctor` edits every value the prover holds (limbs and virtual tensors too)
+/// before the lookups are counted, `doctor_counts` after (cheating-prover tests only).
+fn prove_doctored(
+    m: &Model,
+    sp: &Spec,
+    wc: WeightCommitment,
+    toks: &[usize],
+    tamper: impl FnOnce(&mut crate::model::Tensors),
+    doctor: impl FnOnce(&mut Data),
+    doctor_counts: impl FnOnce(&mut Data),
 ) -> Result<(Proof, Timings, WeightCommitment), String> {
     let mut tm = vec![];
     let mut t0 = Instant::now();
@@ -94,47 +145,50 @@ pub fn prove_with(
     lap("witness: forward pass", &mut tm);
     let WeightCommitment { data: wdata, cm: wcm, root: wroot } = wc;
     let mut data = build_w1(sp, &fwd, wdata)?;
+    doctor(&mut data);
+    count_multiplicities(sp, &mut data)?;
+    doctor_counts(&mut data);
     drop(fwd);
     lap("witness: limbs, multiplicities", &mut tm);
     let c1 = pcs::commit(&data.cv[W1], sp.nbits[W1]);
-    let r1 = c1.root();
+    #[cfg(feature = "cuda")]
+    if c1.dev.is_some() && wcm.dev.is_some() {
+        data.vt = Some(crate::gpu::Buf::from(&data.cv[VT]));
+    }
     data.cm = [Some(wcm), Some(c1), None];
     lap("commit: witness (W1)", &mut tm);
+    prove_committed(m, sp, data, wroot, toks, tm)
+}
+
+/// Everything after the witness commitment.
+fn prove_committed(m: &Model, sp: &Spec, data: Data, wroot: [u8; 32], toks: &[usize], tm: Vec<(String, f64)>) -> Result<(Proof, Timings, WeightCommitment), String> {
+    let r1 = data.cm[W1].as_ref().unwrap().root();
     let mut ch = Chan::new(true, vec![]);
     start(&mut ch, m, &wroot, toks);
     ch.tr.absorb_bytes(&r1);
     ch.grind(crate::soundness::LOOKUP_GRIND)?;
     let (alpha, beta) = (ch.challenge(), ch.challenge());
-    let gkr = crate::mech::get().logup_gkr;
-    let mut r2 = [0u8; 32];
-    if !gkr {
-        data.cv[W2] = build_w2(sp, &data, alpha, beta);
-        lap("logup: inverses", &mut tm);
-        let c2 = pcs::commit(&data.cv[W2], sp.nbits[W2]);
-        r2 = c2.root();
-        data.cm[W2] = Some(c2);
-        lap("commit: logup inverses (W2)", &mut tm);
-        ch.tr.absorb_bytes(&r2);
-    }
     let mut ctx = Ctx::new(sp, ch, Some(&data));
     ctx.alpha = alpha;
     ctx.beta = beta;
     let pb = Pub { m, toks };
     let fail = |e: String| format!("prover failed its own check: {e}");
-    constraints(&mut ctx, &pb).map_err(fail)?;
+    // lookups first: they leave one claim on each virtual tensor, which the layer equations prove
+    check_lookups(&mut ctx).map_err(fail)?;
     check_limbs(&mut ctx).map_err(fail)?;
     ctx.mark("constraints: limbs");
-    check_lookups(&mut ctx).map_err(fail)?;
+    constraints(&mut ctx, &pb).map_err(fail)?;
+    ctx.no_virtual_claims().map_err(fail)?;
     let mut openings = vec![];
-    let commits: Vec<(usize, [u8; 32])> = if gkr { vec![(WT, wroot), (W1, r1)] } else { vec![(WT, wroot), (W1, r1), (W2, r2)] };
+    let commits = [(WT, wroot), (W1, r1)];
     for (cm, root) in commits {
         openings.push(open_commitment(&mut ctx, cm, &root, None).map_err(fail)?.unwrap());
         ctx.mark(&format!("opening: commitment {cm}"));
     }
     let mut timings = tm;
     timings.extend(ctx.timing.iter().cloned());
-    let proof = Proof { roots: [r1, r2], msgs: ctx.ch.msgs, openings };
-    let Data { cv: [wdata, _, _], cm: [wcm, _, _] } = data;
+    let proof = Proof { root: r1, msgs: ctx.ch.msgs, openings };
+    let Data { cv: [wdata, _, _], cm: [wcm, _, _], .. } = data;
     let wc = WeightCommitment { data: wdata, cm: wcm.unwrap(), root: wroot };
     Ok((proof, Timings(merge(timings)), wc))
 }
@@ -165,21 +219,18 @@ pub fn verify_tally(m: &Model, sp: &Spec, wroot: &[u8; 32], toks: &[usize], proo
     }
     let mut ch = Chan::new(false, proof.msgs.clone());
     start(&mut ch, m, wroot, toks);
-    ch.tr.absorb_bytes(&proof.roots[0]);
+    ch.tr.absorb_bytes(&proof.root);
     ch.grind(crate::soundness::LOOKUP_GRIND)?;
     let (alpha, beta) = (ch.challenge(), ch.challenge());
-    let gkr = crate::mech::get().logup_gkr;
-    if !gkr {
-        ch.tr.absorb_bytes(&proof.roots[1]);
-    }
     let mut ctx = Ctx::new(sp, ch, None);
     ctx.alpha = alpha;
     ctx.beta = beta;
     let pb = Pub { m, toks };
-    constraints(&mut ctx, &pb)?;
-    check_limbs(&mut ctx)?;
     check_lookups(&mut ctx)?;
-    let commits: Vec<(usize, [u8; 32])> = if gkr { vec![(WT, *wroot), (W1, proof.roots[0])] } else { vec![(WT, *wroot), (W1, proof.roots[0]), (W2, proof.roots[1])] };
+    check_limbs(&mut ctx)?;
+    constraints(&mut ctx, &pb)?;
+    ctx.no_virtual_claims()?;
+    let commits = [(WT, *wroot), (W1, proof.root)];
     for (k, (cm, root)) in commits.into_iter().enumerate() {
         open_commitment(&mut ctx, cm, &root, Some(proof.openings.get(k).ok_or("missing opening")?))?;
     }
@@ -191,4 +242,183 @@ pub fn verify_tally(m: &Model, sp: &Spec, wroot: &[u8; 32], toks: &[usize], proo
         return Err(format!("refused: soundness tally below {} bits: {}", crate::soundness::TARGET, t.line()));
     }
     Ok(t)
+}
+
+/// Doctored proofs must never be accepted. Each prover here keeps its transcript consistent and
+/// ignores its own failed checks (LENIENT), so only the verifier stands in the way.
+#[cfg(test)]
+mod doctored {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    struct Case {
+        m: Model,
+        sp: Spec,
+        toks: Vec<usize>,
+        root: [u8; 32],
+    }
+
+    /// The tiny model with 17-bit softmax remainders, as GPT-2 has in 9 of its 12 layers.
+    fn case() -> Case {
+        let mut m = crate::model::tiny_model(1);
+        m.shifts.iter_mut().for_each(|s| s.ks = 17);
+        let sp = crate::circuit::spec(&m);
+        let prompt: Vec<usize> = (0..m.cfg.prompt).map(|i| (i * 7 + 3) % m.cfg.v_real).collect();
+        let toks = [prompt.clone(), m.greedy(&prompt).ok().unwrap()].concat();
+        let root = commit_weights(&m, &sp).root;
+        Case { m, sp, toks, root }
+    }
+
+    /// Prove with every doctor in parallel under LENIENT, then return the names of the doctored
+    /// proofs that the (strict) verifier accepts.
+    fn accepted<D: Fn(&mut Data) + Sync>(c: &Case, doctors: &[(String, bool, D)]) -> Vec<String> {
+        LENIENT.store(true, Relaxed);
+        let proofs: Vec<Result<Proof, String>> = doctors
+            .par_iter()
+            .map(|(_, after_counts, d)| {
+                let wc = commit_weights(&c.m, &c.sp);
+                let (before, after) = (|x: &mut Data| if !after_counts { d(x) }, |x: &mut Data| if *after_counts { d(x) });
+                prove_doctored(&c.m, &c.sp, wc, &c.toks, |_| {}, before, after).map(|r| r.0)
+            })
+            .collect();
+        LENIENT.store(false, Relaxed);
+        doctors
+            .iter()
+            .zip(&proofs)
+            .filter(|(_, p)| verify(&c.m, &c.sp, &c.root, &c.toks, p.as_ref().expect("lenient prover")).is_ok())
+            .map(|(d, _)| d.0.clone())
+            .collect()
+    }
+    use crate::sumcheck::LENIENT;
+
+    fn at(sp: &Spec, name: &str) -> (usize, usize, usize) {
+        let d = &sp.tensors[sp.id(name)];
+        (d.commit, d.off, 1 << d.bits)
+    }
+
+    #[test]
+    fn honest_proof_is_accepted() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let (p, _, _) = prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap();
+        verify(&c.m, &c.sp, &c.root, &c.toks, &p).unwrap();
+    }
+
+    /// Every tensor (weights, values, limbs, virtual remainders, lookup counts), one entry moved
+    /// by one. The weights commitment stays the published one.
+    #[test]
+    fn any_changed_value_is_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let doctors: Vec<_> = c
+            .sp
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let (cm, k) = (d.commit, d.off + (i * 7919 + 1) % (1 << d.bits));
+                (d.name.clone(), d.name.starts_with("mult."), move |x: &mut Data| x.cv[cm][k] += F::ONE)
+            })
+            .collect();
+        assert!(doctors.len() > 100);
+        assert_eq!(accepted(&c, &doctors), Vec::<String>::new());
+    }
+
+    /// A reply token that is not the model's top choice, at every reply position.
+    #[test]
+    fn wrong_reply_is_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        for p in c.m.cfg.prompt..c.toks.len() {
+            let mut toks = c.toks.clone();
+            toks[p] = (toks[p] + 1) % c.m.cfg.v_real;
+            LENIENT.store(true, Relaxed);
+            let r = prove_with(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &toks, |_| {});
+            LENIENT.store(false, Relaxed);
+            let (proof, _, _) = r.expect("lenient prover");
+            assert!(verify(&c.m, &c.sp, &c.root, &toks, &proof).is_err(), "reply position {p}");
+        }
+    }
+
+    /// The hole in v6: an upper limb holding a fraction mod p (here h + 1/2), with the lowest limb
+    /// adjusted so the limbs still add up. Tried on every split value.
+    #[test]
+    fn fractional_limbs_are_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let half = F::new(2).inv();
+        let doctors: Vec<_> = c
+            .sp
+            .limbs
+            .iter()
+            .filter(|l| l.limbs.len() > 1)
+            .map(|l| {
+                let name = |j: usize| c.sp.tensors[l.limbs[j]].name.clone();
+                let ((c0, o0, n), (c1, o1, _)) = (at(&c.sp, &name(0)), at(&c.sp, &name(1)));
+                let d = move |x: &mut Data| {
+                    // an entry whose lowest limb can give up 2^(RB-1) and stay in range
+                    let k = (0..n).find(|&k| x.cv[c0][o0 + k].0 >= 1 << (RB - 1)).unwrap_or(0);
+                    x.cv[c1][o1 + k] += half;
+                    x.cv[c0][o0 + k] -= F::pow2(RB as u32 - 1);
+                };
+                (l.name.clone(), false, d)
+            })
+            .collect();
+        assert!(doctors.len() > 10);
+        assert_eq!(accepted(&c, &doctors), Vec::<String>::new());
+    }
+
+    /// The attack v6 accepted: softmax steps moved down by one, 2^17 added to their remainders.
+    #[test]
+    fn moved_softmax_steps_are_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let ((cu, ou, n), (cr, or, _)) = (at(&c.sp, "l0.u"), at(&c.sp, "l0.rs"));
+        let (t, ex) = (c.m.cfg.t(), c.m.ex.clone());
+        let moved = std::sync::atomic::AtomicUsize::new(0);
+        let d = |x: &mut Data| {
+            for i in 0..n {
+                let (row, col, u) = ((i / t) % t, i % t, x.cv[cu][ou + i].0 as usize);
+                if col <= row && u > 0 && ex[u] == ex[u - 1] && x.cv[cr][or + i].0 < 65000 {
+                    x.cv[cu][ou + i] -= F::ONE;
+                    x.cv[cr][or + i] += F::pow2(17);
+                    moved.fetch_add(1, Relaxed);
+                }
+            }
+        };
+        assert_eq!(accepted(&c, &[("softmax steps".to_string(), false, d)]), Vec::<String>::new());
+        assert!(moved.load(Relaxed) > 0);
+    }
+
+    /// One byte changed anywhere in the proof file.
+    #[test]
+    fn any_changed_byte_is_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let (p, _, _) = prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap();
+        let b = crate::io::encode(&p);
+        let ok: Vec<usize> = (0..400usize)
+            .into_par_iter()
+            .map(|i| i * (b.len() - 1) / 399)
+            .filter(|&k| {
+                let mut d = b.clone();
+                d[k] ^= 1;
+                crate::io::decode(&d).and_then(|q| verify(&c.m, &c.sp, &c.root, &c.toks, &q)).is_ok()
+            })
+            .collect();
+        assert_eq!(ok, Vec::<usize>::new());
+    }
+
+    /// The range table holds (b, v) exactly for v < 2^b.
+    #[test]
+    fn range_table_is_exact() {
+        let t = range_table();
+        let mut n = vec![0usize; RB + 1];
+        for (b, v) in t[0].iter().zip(&t[1]).skip(1) {
+            assert!(v.0 < 1 << b.0);
+            n[b.0 as usize] += 1;
+        }
+        assert!(n.iter().enumerate().all(|(b, &c)| c == 1 << b));
+        assert_eq!((t[0][0], t[1][0]), (t[0][1], t[1][1]));
+    }
 }

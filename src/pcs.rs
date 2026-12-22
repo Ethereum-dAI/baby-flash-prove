@@ -135,10 +135,30 @@ pub struct Committed {
     pub lbits: usize,
     cw: Vec<F>, // position-major: position t holds the R rows at cw[t R .. (t + 1) R]
     tree: Vec<Vec<H>>,
+    #[cfg(feature = "cuda")]
+    pub dev: Option<Dev>,
+}
+
+/// A commitment held on the GPU: the values and the Merkle nodes (leaves first). The codeword is
+/// not kept; it is encoded again when the queries are known.
+#[cfg(feature = "cuda")]
+pub struct Dev {
+    pub data: crate::gpu::Buf<F>,
+    tree: crate::gpu::Buf<H>,
+    root: H,
+}
+
+/// Whether a commitment of 2^n values goes to the GPU (small ones, as in tests, stay on the CPU).
+pub fn on_gpu(n: usize) -> bool {
+    cfg!(feature = "cuda") && crate::mech::get().gpu && layout(n).0 == 2 && layout(n).1 >= 12 && groups(layout(n).1).0[0] >= 1
 }
 
 impl Committed {
     pub fn root(&self) -> H {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return d.root;
+        }
         self.tree.last().unwrap()[0]
     }
 }
@@ -149,6 +169,17 @@ pub fn commit(data: &[F], nbits: usize) -> Committed {
     let lb = cb + cfg().rate;
     let (r, c, l) = (1usize << rb, 1usize << cb, 1usize << lb);
     let t0 = std::time::Instant::now();
+    #[cfg(feature = "cuda")]
+    if on_gpu(nbits) {
+        let d = crate::gpu::Buf::from(data);
+        crate::gpu::sync();
+        let up = t0.elapsed().as_secs_f64();
+        let dev = commit_dev(d, nbits);
+        if std::env::var("BFP_QUIET").is_err() {
+            eprintln!("    commit 2^{nbits} on the GPU: upload {up:.2}s, encode + merkle {:.2}s", t0.elapsed().as_secs_f64() - up);
+        }
+        return Committed { nbits, rbits: rb, lbits: lb, cw: vec![], tree: vec![], dev: Some(dev) };
+    }
     let ntt = Ntt::new(lb as u32);
     let ta = t0.elapsed().as_secs_f64();
     let mut cw = crate::field::par_filled(l * r, F::ZERO);
@@ -156,11 +187,7 @@ pub fn commit(data: &[F], nbits: usize) -> Committed {
     if std::env::var("BFP_QUIET").is_err() && nbits > 20 {
         eprintln!("    commit 2^{nbits}: twiddles {ta:.2}s, alloc {:.2}s", tb - ta);
     }
-    if crate::mech::get().gpu {
-        gpu_encode(data, rb, cb, lb, &ntt.tw, &mut cw);
-    } else {
-        cpu_encode(data, r, c, l, &ntt, &mut cw);
-    }
+    cpu_encode(data, r, c, l, &ntt, &mut cw);
     drop(ntt);
     let t1 = std::time::Instant::now();
     let a0 = groups(cb).0[0];
@@ -180,23 +207,51 @@ pub fn commit(data: &[F], nbits: usize) -> Committed {
     if std::env::var("BFP_QUIET").is_err() && nbits > 20 {
         eprintln!("    commit 2^{nbits}: encode {:.2}s, merkle {:.2}s", (t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
     }
-    Committed { nbits, rbits: rb, lbits: lb, cw, tree: tr }
+    Committed {
+        nbits,
+        rbits: rb,
+        lbits: lb,
+        cw,
+        tree: tr,
+        #[cfg(feature = "cuda")]
+        dev: None,
+    }
 }
 
 #[cfg(feature = "cuda")]
-fn gpu_encode(data: &[F], rbits: usize, cbits: usize, lbits: usize, tw: &[F], cw: &mut [F]) {
-    unsafe extern "C" {
-        fn bfp_gpu_encode(data: *const u64, rbits: i32, cbits: i32, lbits: i32, tw: *const u64, out: *mut u64) -> i32;
-    }
-    let rc = unsafe {
-        bfp_gpu_encode(data.as_ptr() as *const u64, rbits as i32, cbits as i32, lbits as i32, tw.as_ptr() as *const u64, cw.as_mut_ptr() as *mut u64)
-    };
-    assert_eq!(rc, 0, "gpu encode failed");
+pub fn commit_buf(data: crate::gpu::Buf<F>, nbits: usize) -> Committed {
+    let (rb, cb) = layout(nbits);
+    Committed { nbits, rbits: rb, lbits: cb + cfg().rate, cw: vec![], tree: vec![], dev: Some(commit_dev(data, nbits)) }
 }
 
-#[cfg(not(feature = "cuda"))]
-fn gpu_encode(_: &[F], _: usize, _: usize, _: usize, _: &[F], _: &mut [F]) {
-    panic!("BFP_GPU=1 needs a build with --features cuda");
+#[cfg(feature = "cuda")]
+pub fn commit_dev(data: crate::gpu::Buf<F>, nbits: usize) -> Dev {
+    let (rb, cb) = layout(nbits);
+    let lb = cb + cfg().rate;
+    crate::gpu::prof("(before commit)");
+    let cw = crate::gpu::encode_f(&data, rb, cb, lb);
+    crate::gpu::prof("commit: encode");
+    let tree = crate::gpu::tree(&cw, rb, lb, groups(cb).0[0]);
+    let root = tree.get(tree.n - 1, 1)[0];
+    crate::gpu::prof("commit: merkle");
+    Dev { data, tree, root }
+}
+
+/// `multi_open` on Merkle nodes stored leaves first on the GPU.
+#[cfg(feature = "cuda")]
+fn multi_open_dev(t: &crate::gpu::Buf<H>, idx: &[usize]) -> Vec<H> {
+    let mut at = 0;
+    let mut n = t.n.div_ceil(2);
+    let mut want = vec![];
+    let mut known: Vec<usize> = idx.to_vec();
+    while n > 1 {
+        let (sib, next) = sibling_step(&known);
+        want.extend(sib.iter().map(|&k| (at + k) as u64));
+        known = next;
+        at += n;
+        n /= 2;
+    }
+    t.gather(&want)
 }
 
 fn cpu_encode(data: &[F], r: usize, c: usize, l: usize, ntt: &Ntt, cw: &mut [F]) {
@@ -297,22 +352,30 @@ fn multi_open(t: &[Vec<H>], idx: &[usize]) -> Vec<H> {
     let mut out = vec![];
     let mut known: Vec<usize> = idx.to_vec();
     for lvl in &t[..t.len() - 1] {
-        let mut next = Vec::with_capacity(known.len());
-        let mut i = 0;
-        while i < known.len() {
-            let k = known[i];
-            if i + 1 < known.len() && known[i + 1] == k ^ 1 {
-                i += 2;
-            } else {
-                out.push(lvl[k ^ 1]);
-                i += 1;
-            }
-            next.push(k >> 1);
-        }
-        next.dedup();
+        let (sib, next) = sibling_step(&known);
+        out.extend(sib.iter().map(|&k| lvl[k]));
         known = next;
     }
     out
+}
+
+/// One level up: the siblings `known` (sorted, unique) does not contain, and the parents.
+fn sibling_step(known: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let mut sib = vec![];
+    let mut next = Vec::with_capacity(known.len());
+    let mut i = 0;
+    while i < known.len() {
+        let k = known[i];
+        if i + 1 < known.len() && known[i + 1] == k ^ 1 {
+            i += 2;
+        } else {
+            sib.push(k ^ 1);
+            i += 1;
+        }
+        next.push(k >> 1);
+    }
+    next.dedup();
+    (sib, next)
 }
 
 fn multi_verify(root: &H, depth: usize, mut nodes: Vec<(usize, H)>, sibs: &[H], what: &str) -> Res<()> {
@@ -377,6 +440,142 @@ fn round3(w: &[E], p: &[E], hi: bool) -> Vec<E> {
 fn fold_hi(t: &[E], r: E) -> Vec<E> {
     let h = t.len() / 2;
     (0..h).into_par_iter().map(|i| t[i] + r * (t[i + h] - t[i])).collect()
+}
+
+/// `prove_or_verify` for a prover whose commitment is on the GPU: the same messages. Each layer's
+/// codeword is encoded from the folded coefficients, which equals folding the previous codeword.
+#[cfg(feature = "cuda")]
+pub fn prove_dev(ch: &mut Chan, n: usize, mut claim: E, mut w: crate::gpu::Buf<E>, cm: &Dev) -> Res<(Vec<E>, E, E, Option<Opening>)> {
+    use crate::gpu::{self, P};
+    let cf = cfg();
+    let (rb, cb) = layout(n);
+    let (grp, m) = groups(cb);
+    let mut rho = vec![E::ZERO; n];
+    let mut op = Opening::default();
+    let mut pe: Option<gpu::Buf<E>> = None;
+    let mut step = |ch: &mut Chan, g: Vec<E>, var: usize, grind: u32| -> Res<E> {
+        let g = ch.msgs_n(3, || g)?;
+        check(g[0] + g[1] == claim, &format!("pcs sumcheck variable {var}"))?;
+        ch.grind(grind)?;
+        let r = ch.challenge();
+        claim = crate::sumcheck::interp(&g, r);
+        rho[var] = r;
+        Ok(r)
+    };
+    for i in 0..rb {
+        let p = |pe: &Option<gpu::Buf<E>>, f: &dyn Fn(P) -> Vec<E>| match pe { Some(b) => f(P::E(b)), None => f(P::F(&cm.data)) };
+        let r = step(ch, p(&pe, &|p| gpu::round3(&w, p, true)), n - 1 - i, cf.grind)?;
+        w = gpu::fold_hi(P::E(&w), r);
+        pe = Some(match &pe { Some(b) => gpu::fold_hi(P::E(b), r), None => gpu::fold_hi(P::F(&cm.data), r) });
+    }
+    gpu::prof("open: row rounds");
+    let mut pe = pe.ok_or("pcs: the GPU path needs a row round")?;
+    // layers >= 1: small ones move to the CPU
+    enum Layer {
+        Dev(gpu::Buf<F>, gpu::Buf<H>, usize), // two rows of 2^lbits, nodes, lbits
+        Host(Vec<E>, Vec<Vec<H>>),
+    }
+    let mut layers: Vec<Layer> = vec![];
+    let mut var = 0;
+    for (gi, &k) in grp.iter().enumerate() {
+        for _ in 0..k {
+            let r = step(ch, gpu::round3(&w, P::E(&pe), false), var, cf.grind)?;
+            w = gpu::fold(&w, r);
+            pe = gpu::fold(&pe, r);
+            var += 1;
+        }
+        gpu::prof("open: column rounds");
+        if gi + 1 < grp.len() {
+            let (cbits, a) = (cb - var, grp[gi + 1]);
+            let lb = cbits + cf.rate;
+            let root = if lb >= 12 && (2usize << a) % 8 == 0 {
+                let cw = gpu::encode_e(&pe, cbits, lb);
+                let t = gpu::tree(&cw, 1, lb, a);
+                let root = t.get(t.n - 1, 1)[0];
+                layers.push(Layer::Dev(cw, t, lb));
+                root
+            } else {
+                let co = pe.get(0, pe.n);
+                let ntt = Ntt::new(lb as u32);
+                let mut c0: Vec<F> = co.iter().map(|x| x.0).collect();
+                let mut c1: Vec<F> = co.iter().map(|x| x.1).collect();
+                for c in [&mut c0, &mut c1] {
+                    c.resize(1 << lb, F::ZERO);
+                    ntt.forward(c);
+                }
+                let f: Vec<E> = c0.into_iter().zip(c1).map(|(a, b)| E(a, b)).collect();
+                let nl = f.len() >> a;
+                let t = tree((0..nl).map(|t| hash_e(&(0..1 << a).map(|s| f[t + s * nl]).collect::<Vec<E>>())).collect());
+                let root = t.last().unwrap()[0];
+                layers.push(Layer::Host(f, t));
+                root
+            };
+            op.roots.push(root);
+            ch.tr.absorb_bytes(&root);
+            gpu::prof("open: layer codeword + tree");
+        }
+    }
+    gpu::prof("open: last layer");
+    op.fin = pe.get(0, 1 << m);
+    for x in &op.fin {
+        ch.tr.absorb_e(*x);
+    }
+    let (mut hw, mut ft) = (w.get(0, 1 << m), op.fin.clone());
+    drop((w, pe));
+    for _ in 0..m {
+        let r = step(ch, round3(&hw, &ft, false), var, 0)?;
+        hw = crate::mle::fold(&hw, r);
+        ft = crate::mle::fold(&ft, r);
+        var += 1;
+    }
+    let counts = leaf_counts(cb + cf.rate, &grp);
+    op.nonce = ch.tr.grind(cf.pow);
+    check(ch.tr.check_pow(cf.pow, op.nonce), "pcs: proof of work")?;
+    let uniq = opened_leaves(ch, cf.q, &counts);
+    let lb = cb + cf.rate;
+    let r = 1usize << rb;
+    gpu::prof("open: final rounds + proof of work");
+    let (a0, nl0) = (1usize << grp[0], counts[0]);
+    let want: Vec<u64> = uniq[0].iter().flat_map(|&t| (0..a0).map(move |s| (t + s * nl0) as u64)).collect();
+    let cw = gpu::encode_f_at(&cm.data, rb, cb, lb, &want);
+    let mut at: Vec<u64> = vec![];
+    for &t in &uniq[0] {
+        for s in 0..a0 {
+            at.extend((0..r).map(|k| ((k << lb) + t + s * nl0) as u64));
+        }
+    }
+    op.l0 = cw.gather(&at).chunks(r << grp[0]).map(|c| c.to_vec()).collect();
+    drop(cw);
+    gpu::prof("open: codeword again for queries");
+    op.sibs.push(multi_open_dev(&cm.tree, &uniq[0]));
+    for (j, l) in layers.iter().enumerate() {
+        let (nl, ar) = (counts[j + 1], 1usize << grp[j + 1]);
+        match l {
+            Layer::Dev(cw, t, lb) => {
+                let at: Vec<u64> = uniq[j + 1].iter().flat_map(|&t| (0..ar).flat_map(move |s| [t + s * nl, (1usize << lb) + t + s * nl])).map(|x| x as u64).collect();
+                op.ls.push(cw.gather(&at).chunks(2 * ar).map(|c| c.chunks(2).map(|x| E(x[0], x[1])).collect()).collect());
+                op.sibs.push(multi_open_dev(t, &uniq[j + 1]));
+            }
+            Layer::Host(f, t) => {
+                op.ls.push(uniq[j + 1].iter().map(|&t| (0..ar).map(|s| f[t + s * nl]).collect()).collect());
+                op.sibs.push(multi_open(t, &uniq[j + 1]));
+            }
+        }
+    }
+    Ok((rho, claim, ft[0], Some(op)))
+}
+
+/// Leaves per committed layer.
+fn leaf_counts(lb: usize, grp: &[usize]) -> Vec<usize> {
+    let mut size = 1usize << lb;
+    grp.iter().map(|&k| { size >>= k; size }).collect()
+}
+
+/// Draw the queries: the distinct leaves opened in each layer.
+#[cfg(feature = "cuda")]
+fn opened_leaves(ch: &mut Chan, q: usize, counts: &[usize]) -> Vec<Vec<usize>> {
+    let chains: Vec<Vec<usize>> = ch.tr.indices(q, counts[0]).iter().map(|&t0| query_chain(t0, counts)).collect();
+    (0..counts.len()).map(|j| sorted_unique(chains.iter().map(|c| c[j]))).collect()
 }
 
 /// The fused sumcheck and opening: proves sum_b W(b) P(b) = `claim` for the committed P.
@@ -527,12 +726,7 @@ pub fn prove_or_verify(
     let pv = ft[0];
     // queries: leaf counts per layer, then the leaf index chain of each query
     let lb = cb + cf.rate;
-    let mut counts = vec![];
-    let mut size = 1usize << lb;
-    for &k in &grp {
-        counts.push(size >> k);
-        size >>= k;
-    }
+    let counts = leaf_counts(lb, &grp);
     let nonce = if ch.prover { ch.tr.grind(cf.pow) } else { op_in.unwrap().nonce };
     check(ch.tr.check_pow(cf.pow, nonce), "pcs: proof of work")?;
     if ch.prover {
@@ -639,20 +833,45 @@ mod tests {
     }
     #[cfg(feature = "cuda")]
     #[test]
-    fn gpu_encode_matches_cpu() {
-        for (rb, cb, lb) in [(3usize, 5usize, 6usize), (2, 10, 12), (0, 12, 13), (4, 9, 12)] {
-            let (r, c, l) = (1usize << rb, 1usize << cb, 1usize << lb);
-            let data: Vec<F> = (0..(r * c) as u64).map(|i| F::new(i.wrapping_mul(0x9e3779b97f4a7c15))).collect();
-            let ntt = Ntt::new(lb as u32);
-            let mut a = vec![F::ZERO; l * r];
-            let mut b = vec![F::ZERO; l * r];
-            cpu_encode(&data, r, c, l, &ntt, &mut a);
-            gpu_encode(&data, rb, cb, lb, &ntt.tw, &mut b);
-            assert!(a == b, "gpu encoding differs at {rb},{cb},{lb}");
+    fn gpu_grind_is_the_smallest_nonce() {
+        for b in [1u8, 7, 200] {
+            let st = [b; 32];
+            let ok = |n: u64| {
+                let h = blake3::Hasher::new().update(&st).update(&n.to_le_bytes()).finalize();
+                u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap()).trailing_zeros() >= 18
+            };
+            assert_eq!(crate::gpu::grind(&st, 18), (0u64..).find(|&n| ok(n)).unwrap());
+        }
+    }
+
+    /// Same root, messages and opening from the GPU and the CPU prover.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gpu_matches_cpu() {
+        let _l = crate::sumcheck::test_lock();
+        for n in [14usize, 17, 20, 23] {
+            let data: Vec<F> = (0..1u64 << n).map(|i| F::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+            let pt: Vec<E> = (0..n as u64).map(|i| E(F(i + 9), F(3 * i + 1))).collect();
+            let val = eval_f(&data, &pt);
+            let cm = commit(&data, n);
+            let mut a = Chan::new(true, vec![]);
+            let (ra, fa, pa, oa) = prove_or_verify(&mut a, n, val, Some((eq_table(&pt), &data, &cm)), &cm.root(), None).unwrap();
+            let dev = commit_dev(crate::gpu::Buf::from(&data), n);
+            assert_eq!(dev.root, cm.root(), "root at {n}");
+            let w = crate::gpu::Buf::new(1 << n);
+            crate::gpu::claims(&w, 0, n, &[(E::ONE, &pt[..])]);
+            assert!(w.get(0, 1 << n) == eq_table(&pt));
+            let mut b = Chan::new(true, vec![]);
+            let (rb, fb, pb, ob) = prove_dev(&mut b, n, val, w, &dev).unwrap();
+            assert_eq!((ra, fa, pa), (rb, fb, pb));
+            assert!(a.msgs == b.msgs, "messages at {n}");
+            let (oa, ob) = (oa.unwrap(), ob.unwrap());
+            assert!(oa.roots == ob.roots && oa.fin == ob.fin && oa.l0 == ob.l0 && oa.ls == ob.ls && oa.sibs == ob.sibs && oa.nonce == ob.nonce, "opening at {n}");
         }
     }
     #[test]
     fn open_verify() {
+        let _l = crate::sumcheck::test_lock();
         for n in [8, 12, 16] {
             run(n, |_| {}).unwrap();
             assert!(run(n, |o| o.l0[0][1] += F::ONE).is_err());

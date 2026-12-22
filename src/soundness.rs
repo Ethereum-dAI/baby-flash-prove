@@ -6,7 +6,7 @@
 //! term they precede (as stwo and ethSTARK count them). Fiat-Shamir is taken in the random-oracle
 //! model and has not been analysed further. Every term is a bound for any prover.
 
-use crate::ctx::{Spec, TB, W1, WT};
+use crate::ctx::{Spec, W1, WT};
 use crate::field::P;
 use crate::pcs::{bits_per_query, cfg, groups, layout};
 
@@ -75,7 +75,7 @@ pub fn tally(spec: &Spec, draws: u64, batches: &[usize]) -> Tally {
     // lookups: after clearing denominators, a polynomial identity in (alpha, beta, gamma) of
     // degree (leaves + table rows) x (largest column count - 1, at least 1)
     let (_, nb) = crate::ctx::merged_layout(spec);
-    let rows = (1u64 << nb) as f64 + (spec.tables.len() as f64) * (1u64 << TB) as f64;
+    let rows = (1u64 << nb) as f64 + spec.tables.iter().map(|t| (1u64 << t.bits) as f64).sum::<f64>();
     let k = spec.lookups.iter().map(|l| l.cols.len()).chain(spec.tables.iter().map(|t| t.cols.len())).max().unwrap_or(1);
     terms.push(Term {
         name: "lookup identity".into(),

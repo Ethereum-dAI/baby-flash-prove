@@ -96,7 +96,7 @@ fn negatives(m: &Model, sp: &bfp::ctx::Spec, root: &[u8; 32], toks: &[usize], pr
     let mut r2 = *root;
     r2[0] ^= 1;
     run("other weights root", toks, &r2, proof, false);
-    let mut p2 = Proof { roots: proof.roots, msgs: proof.msgs.clone(), openings: proof.openings.clone() };
+    let mut p2 = Proof { root: proof.root, msgs: proof.msgs.clone(), openings: proof.openings.clone() };
     let k = p2.msgs.len() / 2;
     p2.msgs[k] = p2.msgs[k] + bfp::field::E::ONE;
     run("one proof message changed", toks, root, &p2, false);
@@ -104,7 +104,9 @@ fn negatives(m: &Model, sp: &bfp::ctx::Spec, root: &[u8; 32], toks: &[usize], pr
 }
 
 /// Cheating provers that keep the transcript consistent; the verifier must reject each.
-fn cheats(m: &Model, sp: &bfp::ctx::Spec, toks: &[usize]) -> serde_json::Value {
+/// Provers that ignore their own failed checks. Each witness is built on the CPU (`prove_with`):
+/// the GPU witness is computed from the committed weights and cannot be doctored.
+fn cheats(m: &Model, sp: &bfp::ctx::Spec, wc: protocol::WeightCommitment, toks: &[usize]) -> serde_json::Value {
     use std::sync::atomic::Ordering::Relaxed;
     let c = &m.cfg;
     let mut res = serde_json::Map::new();
@@ -116,20 +118,19 @@ fn cheats(m: &Model, sp: &bfp::ctx::Spec, toks: &[usize]) -> serde_json::Value {
         println!("  cheat [{name}]: {s} {}", if r.is_err() { "AS EXPECTED" } else { "UNEXPECTED" });
         res.insert(name.into(), serde_json::json!({"result": s, "as_expected": r.is_err()}));
     };
-    let wc = protocol::commit_weights(m, sp);
     let root = wc.root;
     bfp::sumcheck::LENIENT.store(true, Relaxed);
     // 1. a reply token that is not the arg-max
     let mut t1 = toks.to_vec();
     let p = c.prompt + 2;
     t1[p] = (t1[p] + 1) % c.v_real;
-    let (pf, _, wc) = protocol::prove(m, sp, wc, &t1).expect("lenient prover");
+    let (pf, _, wc) = protocol::prove_with(m, sp, wc, &t1, |_| {}).expect("lenient prover");
     bfp::sumcheck::LENIENT.store(false, Relaxed);
     record("reply token not the arg-max", protocol::verify(m, sp, &root, &t1, &pf));
     // 2. one softmax numerator changed in the witness (causal part, layer 0, head 0)
     bfp::sumcheck::LENIENT.store(true, Relaxed);
     let t = c.t();
-    let (pf, _, wc) = protocol::prove_with(m, sp, wc, toks, |w| {
+    let (pf, _, mut wc) = protocol::prove_with(m, sp, wc, toks, |w| {
         let e = w.get_mut("l0.ex").unwrap();
         e[(t - 1) * t + 1] += 1;
     })
@@ -139,10 +140,9 @@ fn cheats(m: &Model, sp: &bfp::ctx::Spec, toks: &[usize]) -> serde_json::Value {
     // 3. weights differ from the committed copy (one weight of l0.Wv moved by one)
     let mut m2 = Model { cfg: m.cfg.clone(), shifts: m.shifts.clone(), w: m.w.clone(), ex: m.ex.clone(), gt: m.gt.clone() };
     m2.w.get_mut("l0.Wv").unwrap()[0] += 1;
-    let wc2 = protocol::commit_weights(&m2, sp);
-    let fake = protocol::WeightCommitment { data: wc2.data, cm: wc.cm, root };
+    wc.data[sp.tensors[sp.id("l0.Wv")].off] += bfp::field::F::ONE;
     bfp::sumcheck::LENIENT.store(true, Relaxed);
-    let r = protocol::prove(&m2, sp, fake, toks);
+    let r = protocol::prove_with(&m2, sp, wc, toks, |_| {});
     bfp::sumcheck::LENIENT.store(false, Relaxed);
     match r {
         Ok((pf, _, _)) => record("weights differ from the commitment", protocol::verify(m, sp, &root, toks, &pf)),
@@ -155,12 +155,11 @@ fn run(m: Model, toks: Vec<usize>, out: Option<&str>, reps: usize, neg: bool) {
     let t = Instant::now();
     let sp = spec(&m);
     println!(
-        "spec: {} tensors, {} lookups; commitments 2^{} (weights), 2^{} (witness), 2^{} (inverses) [{:.2}s]",
+        "spec: {} tensors, {} lookups; commitments 2^{} (weights), 2^{} (witness) [{:.2}s]",
         sp.tensors.len(),
         sp.lookups.len(),
         sp.nbits[0],
         sp.nbits[1],
-        sp.nbits[2],
         secs(t)
     );
     let t = Instant::now();
@@ -186,6 +185,8 @@ fn run(m: Model, toks: Vec<usize>, out: Option<&str>, reps: usize, neg: bool) {
             proof.msgs.len() as f64 * 16.0 / 1e6,
             proof.openings.iter().map(|o| (o.bytes() as f64 / 1e4).round() / 1e2).collect::<Vec<_>>()
         );
+        let digest = blake3::hash(&bfp::io::encode(&proof)).to_hex().to_string();
+        println!("proof blake3 {digest}");
         for (n, s) in &tm.0 {
             println!("    {s:8.2}s  {n}");
         }
@@ -201,13 +202,17 @@ fn run(m: Model, toks: Vec<usize>, out: Option<&str>, reps: usize, neg: bool) {
         }
         let tally = ok.as_ref().ok().cloned();
         let negs = if neg && rep == 0 {
-            serde_json::json!({"inputs": negatives(&m, &sp, &root, &toks, &proof), "cheating_provers": cheats(&m, &sp, &toks)})
+            let inputs = negatives(&m, &sp, &root, &toks, &proof);
+            // the cheats use up the commitment (two do not fit on the GPU), so commit again after
+            let cheating = cheats(&m, &sp, wc, &toks);
+            wc = protocol::commit_weights(&m, &sp);
+            serde_json::json!({"inputs": inputs, "cheating_provers": cheating})
         } else {
             serde_json::Value::Null
         };
         runs.push(serde_json::json!({
             "prove_s": prove_s, "verify_s": verify_s, "accepted": ok.is_ok(),
-            "proof_bytes": proof.bytes(), "phases": tm.0, "negatives": negs, "soundness": tally,
+            "proof_bytes": proof.bytes(), "proof_blake3": digest, "phases": tm.0, "negatives": negs, "soundness": tally,
         }));
         if ok.is_err() {
             break;
@@ -351,9 +356,8 @@ fn main() {
                 used[d.commit] += 1 << d.bits;
             }
             println!("tensors {}, lookups {}, nbits {:?}, used {:?}", sp.tensors.len(), sp.lookups.len(), sp.nbits, used);
-            let gkr: usize = sp.lookups.iter().map(|l| 2 * l.bits * l.bits.saturating_sub(1) + 4 * l.bits + 2).sum();
             let rows: u64 = sp.lookups.iter().map(|l| 1u64 << l.bits).sum();
-            println!("lookup rows {rows} (2^{:.2}); per-lookup GKR messages {gkr} E = {:.2} MB", (rows as f64).log2(), gkr as f64 * 16.0 / 1e6);
+            println!("lookup rows {rows} (2^{:.2})", (rows as f64).log2());
         }
         _ => eprintln!("usage: bfp tiny [--seed N] | bfp gpt2 DIR [--window I] [--reps N] [--negatives] [--out FILE]"),
     }

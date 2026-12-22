@@ -8,7 +8,7 @@ use crate::protocol::Proof;
 use crate::sumcheck::Res;
 use std::collections::HashMap;
 
-const MAGIC: &[u8; 8] = b"BFPPRF06";
+const MAGIC: &[u8; 8] = b"BFPPRF07";
 
 struct W(Vec<u8>);
 impl W {
@@ -68,8 +68,7 @@ impl R<'_> {
 
 pub fn encode(p: &Proof) -> Vec<u8> {
     let mut w = W(MAGIC.to_vec());
-    w.h(&p.roots[0]);
-    w.h(&p.roots[1]);
+    w.h(&p.root);
     w.u32(p.msgs.len());
     p.msgs.iter().for_each(|x| w.e(*x));
     w.u32(p.openings.len());
@@ -104,9 +103,9 @@ pub fn encode(p: &Proof) -> Vec<u8> {
 pub fn decode(b: &[u8]) -> Res<Proof> {
     let mut r = R(b, 0);
     if r.take(8)? != MAGIC {
-        return Err("proof: not a baby-flash-prove v6 proof".into());
+        return Err("proof: not a baby-flash-prove v7 proof".into());
     }
-    let roots = [r.h()?, r.h()?];
+    let root = r.h()?;
     let n = r.n(16)?;
     let msgs = (0..n).map(|_| r.e()).collect::<Res<Vec<E>>>()?;
     let no = r.n(4)?;
@@ -143,7 +142,7 @@ pub fn decode(b: &[u8]) -> Res<Proof> {
     if r.1 != b.len() {
         return Err("proof: trailing bytes".into());
     }
-    Ok(Proof { roots, msgs, openings })
+    Ok(Proof { root, msgs, openings })
 }
 
 /// The public parameters as JSON: per-layer shifts and the softmax and GELU tables. They are
@@ -201,6 +200,7 @@ mod tests {
 
     #[test]
     fn proof_bytes_round_trip() {
+        let _l = crate::sumcheck::test_lock();
         let m = crate::model::tiny_model(1);
         let sp = spec(&m);
         let prompt: Vec<usize> = (0..m.cfg.prompt).map(|i| (i * 7 + 3) % m.cfg.v_real).collect();
@@ -218,7 +218,7 @@ mod tests {
         assert!(decode(&c).is_err());
         // a flipped byte in the messages: refused by decode or by verify
         let mut d = b.clone();
-        d[8 + 64 + 4 + 3] ^= 1;
+        d[8 + 32 + 4 + 3] ^= 1;
         assert!(decode(&d).and_then(|q| verify(&m, &sp, &root, &toks, &q)).is_err());
     }
 }
