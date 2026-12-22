@@ -151,10 +151,13 @@ pub fn sumcheck_tabs(ch: &mut Chan, n: usize, deg: usize, claim: E, tabs: Option
         #[cfg(feature = "cuda")]
         Err(t) => {
             let mut t = to_device(t);
-            let pts: Vec<usize> = (0..=deg).collect();
+            // the value at 1 is the claim minus the value at 0
+            let pts: Vec<usize> = std::iter::once(0).chain(2..=deg).collect();
             let (mut point, mut claim) = (vec![], claim);
             while n - point.len() > GPU_VARS {
-                let ev = ch.msgs_n(deg + 1, || crate::gpu::round(&t, terms, &pts, None))?;
+                let mut ev = crate::gpu::round(&t, terms, &pts, None);
+                ev.insert(1, claim - ev[0]);
+                let ev = ch.msgs_n(deg + 1, || ev)?;
                 check(ev[0] + ev[1] == claim, &format!("sumcheck round {}", point.len()))?;
                 let r = ch.challenge();
                 claim = interp(&ev, r);

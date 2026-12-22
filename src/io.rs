@@ -8,7 +8,7 @@ use crate::protocol::Proof;
 use crate::sumcheck::Res;
 use std::collections::HashMap;
 
-const MAGIC: &[u8; 8] = b"BFPPRF07";
+const MAGIC: &[u8; 8] = b"BFPPRF08";
 
 struct W(Vec<u8>);
 impl W {
@@ -103,7 +103,7 @@ pub fn encode(p: &Proof) -> Vec<u8> {
 pub fn decode(b: &[u8]) -> Res<Proof> {
     let mut r = R(b, 0);
     if r.take(8)? != MAGIC {
-        return Err("proof: not a baby-flash-prove v7 proof".into());
+        return Err("proof: not in this version's format".into());
     }
     let root = r.h()?;
     let n = r.n(16)?;

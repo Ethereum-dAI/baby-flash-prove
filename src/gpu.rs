@@ -49,7 +49,11 @@ unsafe extern "C" {
     fn g_round3(w: *const E, p: *const E, pf: *const F, half: u64, hi: i32, out: *mut E) -> i32;
     fn g_round(tabs: *const *const E, nt: i32, half: u64, terms: *const TermC, ntm: i32, pts: i32, eqpt: *const E, m: i32, out: *mut E) -> i32;
     fn g_tab(out: *mut E, n: u64, tbl: *const E, len: u64, sh: i32) -> i32;
-    fn g_le(out: *mut E, n: u64, tb: i32) -> i32;
+    fn g_fold_tab(out: *mut E, n: u64, tb: i32, hb: i32, sq: *const E, di: *const E, c: *const E16) -> i32;
+    fn g_fold_claims(w: *mut E, n: u64, base: u64, tb: i32, hb: i32, diag: i32, nc: i32, pts: *const E, scale: *const E) -> i32;
+    fn g_evals(f: *const *const F, nf: i32, bits: i32, pt: *const E, out: *mut E) -> i32;
+    fn g_pack(d: *const Src, out: *mut F, n: u64) -> i32;
+    fn g_pack_fold(d: *const F, out: *mut F, n: u64, base: u64, tb: i32, diag: i32) -> i32;
     fn g_eval(f: *const F, bits: i32, pt: *const E, out: *mut E) -> i32;
     fn g_contract(s: *const Src, ny: u64, sb: i32, ns: u64, e: *const E, out: *mut E) -> i32;
     fn g_score(q: *const F, k: *const F, out: *mut E, tb: i32, db: i32, dhb: i32) -> i32;
@@ -62,7 +66,7 @@ unsafe extern "C" {
     fn g_layernorm(x: *const F, outs: *const *mut F, c: *const LnC) -> i32;
     fn g_matmul(a: *const F, w: *const F, b: *const F, y: *mut F, r: *mut F, tb: i32, kb: i32, nb: i32, k: i32, ybits: i32) -> i32;
     fn g_attention(q: *const F, k: *const F, v: *const F, ex: *const F, outs: *const *mut F, c: *const AttC) -> i32;
-    fn g_logits(wsel: *const F, wh: *const F, bh: *const F, y: *const u32, g: *mut F, d: *mut F, cb: i32, vb: i32, db: i32, vreal: u64, big: i64) -> i32;
+    fn g_logits(wsel: *const F, wh: *const F, bh: *const F, y: *const u32, g: *mut F, d: *mut F, cb: i32, vb: i32, db: i32, vreal: u64, vcov: u64, big: i64) -> i32;
     fn g_limbs(c: F, s: *const Src, ns: i32, n: u64, rb: i32, m: i32, out: *const *mut F) -> i32;
     fn g_hist(c0: F, s0: *const Src, n0: i32, c1: F, s1: *const Src, n1: i32, rng: i32, t1: *const F, rows: u64, n: u64, cnt: *mut u32) -> i32;
     fn g_widen(a: *const u32, o: *mut F, n: u64) -> i32;
@@ -298,17 +302,34 @@ pub fn hot(n: usize, at: impl Iterator<Item = usize>) -> Buf<E> {
     }
     o
 }
-/// [j <= i] for x = j + 2^tb i + ..
-pub fn le(n: usize, tb: usize) -> Buf<E> {
+/// `Ctx::fold_tab` on the GPU.
+pub fn fold_tab(n: usize, tb: usize, sq: &[E], di: &[E], c: E) -> Buf<E> {
+    assert!(sq.len() == n - 1 && di.len() == n - 1 - tb);
     let o = Buf::new(1 << n);
-    ok(unsafe { g_le(o.at(0), o.n as u64, tb as i32) }, "le");
+    ok(unsafe { g_fold_tab(o.at(0), o.n as u64, tb as i32, (n - 2 * tb) as i32, sq.as_ptr(), di.as_ptr(), &E16(c)) }, "fold_tab");
     o
+}
+/// w[off + y] += the weights of claims (scale, padded point) on a folded tensor's entry base + y
+/// of its squares (part 0) or diagonals (part 1).
+pub fn fold_claims(w: &Buf<E>, off: usize, bits: usize, base: usize, tb: usize, part: usize, list: &[(E, &[E])]) {
+    assert!(off + (1 << bits) <= w.n);
+    let n = list[0].1.len();
+    assert!(list.iter().all(|c| c.1.len() == n) && base + (1 << bits) <= 1 << (n - 1 - if part == 1 { tb } else { 0 }));
+    let pts: Vec<E> = list.iter().flat_map(|c| c.1.iter().copied()).collect();
+    let sc: Vec<E> = list.iter().map(|c| c.0).collect();
+    ok(unsafe { g_fold_claims(w.at(off), 1 << bits, base as u64, tb as i32, (n - 2 * tb) as i32, part as i32, sc.len() as i32, pts.as_ptr(), sc.as_ptr()) }, "fold_claims");
 }
 /// SAFETY for the raw-pointer functions below: pointers come from `Data::dev` or `Buf::at`, and
 /// the shapes are the tensors' own.
 pub fn eval(f: *const F, pt: &[E]) -> E {
     let mut o = E::ZERO;
     ok(unsafe { g_eval(f, pt.len() as i32, pt.as_ptr(), &mut o) }, "eval");
+    o
+}
+/// `eval` of several tensors of one size at one point.
+pub fn evals(f: &[*const F], pt: &[E]) -> Vec<E> {
+    let mut o = vec![E::ZERO; f.len()];
+    ok(unsafe { g_evals(f.as_ptr(), f.len() as i32, pt.len() as i32, pt.as_ptr(), o.as_mut_ptr()) }, "evals");
     o
 }
 /// out[y] = sum_i e[i] p[gather(y) + (i << sb)], y < 2^nb.
@@ -347,19 +368,24 @@ struct AttC {
     ks: i32,
     ky: i32,
     pr: i32,
+    hcov: i32,
+    denpad: i32,
 }
 
-/// `Model::forward` and `build_w1` on the GPU: the witness commitment's values and the virtual
-/// tensors. `wt` holds the weights. Refuses what the CPU version refuses.
-pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks: &[usize]) -> Result<(Buf<F>, Buf<F>), String> {
-    use crate::ctx::{LimbSrc, RANGE, RB, VT, View, W1, device_src};
+/// `Model::forward`, `build_w1` and `pack` on the GPU: the padded witness and virtual tensors, then
+/// the packed ones. `wt` holds the weights. Refuses what the CPU version refuses.
+pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks: &[usize]) -> Result<(Buf<F>, Buf<F>, Buf<F>, Buf<F>), String> {
+    use crate::ctx::{LimbSrc, RANGE, RB, Shape, VT, View, W1, WT, device_src};
     let c = &m.cfg;
     let (tb, db, fb, hb) = (c.t_bits, c.d_bits, c.f_bits, c.h_bits());
     // the kernels read 2^tb token ids and index the embedding by them
     crate::protocol::check_window(m, toks)?;
     let w1 = Buf::<F>::new(sp.size(W1));
     let vt = Buf::<F>::new(sp.size(VT));
+    let w1p = Buf::<F>::new(sp.packed_size(W1));
+    let vtp = Buf::<F>::new(sp.packed_size(VT));
     zero(&w1);
+    zero(&w1p);
     let p = |n: &str| -> *mut F {
         let d = &sp.tensors[sp.id(n)];
         [wt, &w1, &vt][d.commit].at(d.off)
@@ -392,7 +418,7 @@ pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks
                 matmul(&n("ln1.w"), &n(w), &n(b), &n(y), db, db, k, 16);
             }
             let o: Vec<*mut F> = ["u", "rs", "o", "ex", "mx", "den", "R", "rR", "y", "y.r"].iter().map(|x| p(&n(x))).collect();
-            let ac = AttC { tb: i(tb), db: i(db), dhb: i(db - hb), ks: s.ks as i32, ky: s.ky as i32, pr: c.pr as i32 };
+            let ac = AttC { tb: i(tb), db: i(db), dhb: i(db - hb), ks: s.ks as i32, ky: s.ky as i32, pr: c.pr as i32, hcov: i(c.h_cov()), denpad: crate::model::DEN_PAD as i32 };
             ok(g_attention(p(&n("q")), p(&n("k")), p(&n("v")), ex.at(0), o.as_ptr(), &ac), "attention");
             matmul(&n("y"), &n("Wo"), &n("bo"), &n("ao"), db, db, s.ko, 22);
             ok(g_addx(p(&format!("x{l}")), p(&n("ao")), p(&n("xm")), act), "add");
@@ -408,7 +434,7 @@ pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks
         let r0 = c.chk_start();
         let ys: Vec<u32> = (0..1usize << c.chk_bits).map(|j| t32[r0 + j + 1]).collect();
         let d = Buf::<F>::new(1 << (c.v_bits + c.chk_bits));
-        ok(g_logits(p("lnf.w").add(r0 << db), p("Wh"), p("bh"), ys.as_ptr(), p("g"), d.at(0), i(c.chk_bits), i(c.v_bits), i(db), c.v_real as u64, c.big), "logits");
+        ok(g_logits(p("lnf.w").add(r0 << db), p("Wh"), p("bh"), ys.as_ptr(), p("g"), d.at(0), i(c.chk_bits), i(c.v_bits), i(db), c.v_real as u64, c.v_cov() as u64, c.big), "logits");
         prof("witness: logits");
         for lb in &sp.limbs {
             let (k0, src): (F, Vec<Src>) = match &lb.src {
@@ -421,15 +447,47 @@ pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks
         prof("witness: limbs");
         let cnt: Vec<Buf<u32>> = sp.tables.iter().map(|t| { let b = Buf::new(1 << t.bits); zero(&b); b }).collect();
         let t1: Vec<Buf<F>> = sp.tables.iter().map(|t| Buf::from(&t.cols[1])).collect();
-        for lk in &sp.lookups {
+        let mults: Vec<usize> = sp.tables.iter().map(|t| t.mult).collect();
+        for (i, d) in sp.tensors.iter().enumerate().filter(|(i, d)| d.commit != WT && !mults.contains(i)) {
+            let dst = if d.commit == W1 { &w1p } else { &vtp };
+            for (k, part) in d.parts.iter().enumerate() {
+                for b in &part.blocks {
+                    assert!(b.off + (1 << b.bits) <= dst.n);
+                    match d.shape {
+                        Shape::Trim { s, t, .. } => {
+                            // block bits: s low ones, the rest above the trimmed ones, then the free trimmed ones
+                            let (low, e) = (part.low(), b.bits - part.low());
+                            let mut src = device_src(&[], p(&sp.tensors[i].name).add(b.c0 << s), E::ONE);
+                            for (from, to, len) in [(0, 0, s), (s, s + t, low - s), (low, s, e)] {
+                                if len > 0 {
+                                    src.r[src.nr as usize] = Run { s: from as u32, d: to as u32, m: (1 << len) - 1 };
+                                    src.nr += 1;
+                                }
+                            }
+                            ok(g_pack(&src, dst.at(b.off), 1 << b.bits), "pack");
+                        }
+                        Shape::Fold { tb, .. } => ok(g_pack_fold(p(&d.name), dst.at(b.off), 1 << b.bits, (b.c0 << part.low()) as u64, tb as i32, k as i32), "pack_fold"),
+                    }
+                }
+            }
+        }
+        prof("witness: pack");
+        for pl in &crate::ctx::merged_layout(sp).0 {
+            let lk = &sp.lookups[pl.lookup];
             assert_eq!(lk.cols.len(), 2);
-            let s: Vec<Vec<Src>> = lk.cols.iter().map(|l| l.terms.iter().map(|(k, v)| view(v, E::from_f(*k))).collect()).collect();
+            let id: Vec<usize> = (0..pl.bits).collect();
+            let s: Vec<Vec<Src>> = lk.cols.iter().map(|l| l.terms.iter().map(|(k, v)| {
+                let d = &sp.tensors[v.t];
+                device_src(&id, [wt, &w1p, &vtp][d.commit].at(d.parts[pl.part].blocks[pl.block].off), E::from_f(*k))
+            }).collect()).collect();
             let rng = if lk.table == RANGE { assert!(s[0].is_empty()); lk.cols[0].c.0 as i32 } else { -1 };
             let rows = 1u64 << sp.tables[lk.table].bits;
-            ok(g_hist(lk.cols[0].c, s[0].as_ptr(), s[0].len() as i32, lk.cols[1].c, s[1].as_ptr(), s[1].len() as i32, rng, t1[lk.table].at(0), rows, 1 << lk.bits, cnt[lk.table].at(0)), "hist");
+            ok(g_hist(lk.cols[0].c, s[0].as_ptr(), s[0].len() as i32, lk.cols[1].c, s[1].as_ptr(), s[1].len() as i32, rng, t1[lk.table].at(0), rows, 1 << pl.bits, cnt[lk.table].at(0)), "hist");
         }
         for (t, b) in sp.tables.iter().zip(&cnt) {
-            ok(g_widen(b.at(0), p(&sp.tensors[t.mult].name), b.n as u64), "widen");
+            let d = &sp.tensors[t.mult];
+            ok(g_widen(b.at(0), p(&d.name), b.n as u64), "widen");
+            ok(g_widen(b.at(0), w1p.at(d.parts[0].blocks[0].off), b.n as u64), "widen");
         }
         prof("witness: multiplicities");
         let mut bad = 0;
@@ -438,5 +496,5 @@ pub fn witness(m: &crate::model::Model, sp: &crate::ctx::Spec, wt: &Buf<F>, toks
             return Err(format!("the integer model refuses this request: {bad} range or lookup conditions fail (a value out of range, or a reply token that is not the top choice)"));
         }
     }
-    Ok((w1, vt))
+    Ok((w1, vt, w1p, vtp))
 }

@@ -125,17 +125,17 @@ fn prove_gpu(m: &Model, sp: &Spec, wc: WeightCommitment, toks: &[usize]) -> Resu
     // model's, so a prover handed other weights refuses instead of proving the committed model
     let (r, same): (Result<_, String>, Res<()>) = std::thread::scope(|s| {
         let h = s.spawn(|| weights_match(m, sp, &wc.data));
-        let r = crate::gpu::witness(m, sp, &wc.cm.dev.as_ref().unwrap().data, toks).map(|(w1, vt)| {
+        let r = crate::gpu::witness(m, sp, &wc.cm.dev.as_ref().unwrap().data, toks).map(|(w1, vt, w1p, vtp)| {
             let t_wit = t.elapsed().as_secs_f64();
-            (pcs::commit_buf(w1, sp.nbits[W1]), vt, t_wit)
+            (pcs::commit_buf(w1p, sp.nbits[W1]), w1, vt, vtp, t_wit)
         });
         (r, h.join().unwrap())
     });
     same.map_err(|e| format!("prover failed its own check: {e}"))?;
-    let (c1, vt, t_wit) = r?;
+    let (c1, w1, vt, vtp, t_wit) = r?;
     let tm = vec![("witness".to_string(), t_wit), ("commit: witness (W1)".to_string(), t.elapsed().as_secs_f64() - t_wit)];
     let root = wc.root;
-    let data = Data { cv: [wc.data, vec![], vec![]], cm: [Some(wc.cm), Some(c1), None], vt: Some(vt) };
+    let data = Data { cv: [wc.data, vec![], vec![]], pk: [vec![], vec![], vec![]], cm: [Some(wc.cm), Some(c1), None], vt: Some(vt), w1: Some(w1), vtp: Some(vtp) };
     prove_committed(m, sp, data, root, toks, tm)
 }
 
@@ -173,16 +173,28 @@ fn prove_doctored(
     let WeightCommitment { data: wdata, cm: wcm, root: wroot } = wc;
     let mut data = build_w1(sp, &fwd, wdata)?;
     doctor(&mut data);
+    pack(sp, &mut data)?;
     count_multiplicities(sp, &mut data)?;
     doctor_counts(&mut data);
+    sp.tables.iter().try_for_each(|t| pack_tensor(sp, &mut data, t.mult))?;
     drop(fwd);
     lap("witness: limbs, multiplicities", &mut tm);
-    let c1 = pcs::commit(&data.cv[W1], sp.nbits[W1]);
+    let c1 = pcs::commit(&data.pk[W1], sp.nbits[W1]);
     #[cfg(feature = "cuda")]
     if c1.dev.is_some() && wcm.dev.is_some() {
         data.vt = Some(crate::gpu::Buf::from(&data.cv[VT]));
+        data.w1 = Some(crate::gpu::Buf::from(&data.cv[W1]));
+        data.vtp = Some(crate::gpu::Buf::from(&data.pk[VT]));
     }
     data.cm = [Some(wcm), Some(c1), None];
+    // a cheating prover's weights must reach the GPU too, which otherwise computes with the
+    // committed copy (and so proves the honest statement)
+    #[cfg(feature = "cuda")]
+    if crate::sumcheck::lenient() {
+        if let Some(d) = data.cm[WT].as_mut().unwrap().dev.as_mut() {
+            d.data = crate::gpu::Buf::from(&data.cv[WT]);
+        }
+    }
     lap("commit: witness (W1)", &mut tm);
     prove_committed(m, sp, data, wroot, toks, tm)
 }
@@ -334,23 +346,105 @@ mod doctored {
     }
 
     /// Every tensor (weights, values, limbs, virtual remainders, lookup counts), one entry moved
-    /// by one. The weights commitment stays the published one.
+    /// by one in every block that is stored: large blocks, tail blocks and diagonals (layers after
+    /// the first repeat its shapes, so there one block each). The weights commitment stays the
+    /// published one.
     #[test]
     fn any_changed_value_is_refused() {
         let _l = crate::sumcheck::test_lock();
         let c = case();
-        let doctors: Vec<_> = c
-            .sp
-            .tensors
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let (cm, k) = (d.commit, d.off + (i * 7919 + 1) % (1 << d.bits));
-                (d.name.clone(), d.name.starts_with("mult."), move |x: &mut Data| x.cv[cm][k] += F::ONE)
-            })
-            .collect();
-        assert!(doctors.len() > 100);
+        let mut doctors = vec![];
+        let (mut tails, mut diagonals) = (0, 0);
+        for (i, d) in c.sp.tensors.iter().enumerate() {
+            let blocks: Vec<_> = d.parts.iter().enumerate().flat_map(|(k, p)| p.blocks.iter().map(move |b| (k, p, b))).collect();
+            let later = d.name.starts_with('l') && !d.name.starts_with("l0.") && !d.name.starts_with("lnf");
+            for (n, (k, p, b)) in blocks.iter().enumerate() {
+                if later && n != i % blocks.len() {
+                    continue;
+                }
+                tails += (b.c0 > 0) as usize;
+                diagonals += (*k == 1) as usize;
+                let x = d.dense(*k, (b.c0 << p.low()) + (i * 7919 + 1) % (1 << b.bits));
+                let (cm, at) = (d.commit, d.off + x);
+                doctors.push((format!("{} part {k} block {n}", d.name), d.name.starts_with("mult."), move |x: &mut Data| x.cv[cm][at] += F::ONE));
+            }
+        }
+        assert!(doctors.len() > 250 && tails > 50 && diagonals > 5, "{} {tails} {diagonals}", doctors.len());
         assert_eq!(accepted(&c, &doctors), Vec::<String>::new());
+    }
+
+    /// Entries that are not stored are public constants. A prover that holds something else there
+    /// is refused, or sends the honest proof (it never used the entry).
+    #[test]
+    fn unstored_entries_cannot_change_a_proof() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let honest = crate::io::encode(&prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap().0);
+        let cases: Vec<(String, usize, usize)> = c.sp.tensors.iter().enumerate().filter(|(_, d)| d.shape != FULL).map(|(i, d)| {
+            let mut stored = vec![false; 1 << d.bits];
+            for (k, p) in d.parts.iter().enumerate() {
+                (0..p.m << p.low()).for_each(|y| assert!(!std::mem::replace(&mut stored[d.dense(k, y)], true), "{} stores an entry twice", d.name));
+            }
+            let free: Vec<usize> = (0..stored.len()).filter(|&x| !stored[x]).collect();
+            (d.name.clone(), d.commit, d.off + free[i * 7919 % free.len()])
+        }).collect();
+        assert!(cases.len() > 60);
+        LENIENT.store(true, Relaxed);
+        let proofs: Vec<Proof> = cases.par_iter().map(|&(_, cm, at)| {
+            prove_doctored(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks, |_| {}, |x| x.cv[cm][at] += F::ONE, |_| {}).expect("lenient prover").0
+        }).collect();
+        LENIENT.store(false, Relaxed);
+        let mut same = 0;
+        for ((name, _, _), p) in cases.iter().zip(&proofs) {
+            if verify(&c.m, &c.sp, &c.root, &c.toks, p).is_ok() {
+                assert!(crate::io::encode(p) == honest, "{name}: a different proof was accepted");
+                same += 1;
+            }
+        }
+        assert!(same < cases.len());
+    }
+
+    /// The folded tensors store exactly the causal entries of the heads in use.
+    #[test]
+    fn folding_stores_the_causal_entries() {
+        let c = case();
+        let d = &c.sp.tensors[c.sp.id("l0.u")];
+        let (t, hs) = (c.m.cfg.t(), c.m.cfg.h_cov());
+        assert!(hs * c.m.cfg.dh() >= c.m.cfg.d_real && hs < c.m.cfg.hp());
+        let mut at: Vec<usize> = d.parts.iter().enumerate().flat_map(|(k, p)| (0..p.m << p.low()).map(move |y| (k, y))).map(|(k, y)| d.dense(k, y)).collect();
+        at.sort();
+        let want: Vec<usize> = (0..hs * t * t).filter(|x| x % t <= (x / t) % t).collect();
+        assert_eq!(at, want);
+    }
+
+    /// A prover that assumes another padding value than the published one. Where the
+    /// protocol never evaluates the padding, that prover sends exactly the honest proof; nothing
+    /// else passes.
+    #[test]
+    fn wrong_padding_is_refused() {
+        let _l = crate::sumcheck::test_lock();
+        let c = case();
+        let honest = crate::io::encode(&prove(&c.m, &c.sp, commit_weights(&c.m, &c.sp), &c.toks).unwrap().0);
+        let names: Vec<&str> = vec!["x1", "l0.q", "l0.q.r", "l0.ln1.w", "l0.ln1.rw", "l0.h", "l0.h.r", "l0.g", "l0.ao.r", "d.lb0", "d.lb2"];
+        LENIENT.store(true, Relaxed);
+        let proofs: Vec<Proof> = names.par_iter().map(|n| {
+            let mut sp = crate::circuit::spec(&c.m);
+            let i = sp.id(n);
+            assert_ne!(sp.tensors[i].shape, FULL);
+            sp.tensors[i].pad += F::ONE;
+            let d = sp.tensors[i].clone();
+            let Shape::Trim { s, t, m } = d.shape else { panic!() };
+            // its padded tensor holds that value too
+            let doctor = |x: &mut Data| (0..1usize << d.bits).filter(|y| (y >> s) & ((1 << t) - 1) >= m).for_each(|y| x.cv[d.commit][d.off + y] = d.pad);
+            prove_doctored(&c.m, &sp, commit_weights(&c.m, &sp), &c.toks, |_| {}, doctor, |_| {}).expect("lenient prover").0
+        }).collect();
+        LENIENT.store(false, Relaxed);
+        let ok: Vec<&str> = names.iter().zip(&proofs).filter(|(_, p)| verify(&c.m, &c.sp, &c.root, &c.toks, p).is_ok()).map(|(n, p)| {
+            assert!(crate::io::encode(p) == honest, "{n}: a different proof was accepted");
+            *n
+        }).collect();
+        // these are only evaluated through their stored values
+        assert_eq!(ok, ["l0.q.r", "l0.ln1.rw", "l0.h", "l0.h.r", "l0.ao.r"]);
     }
 
     /// A reply token that is not the model's top choice, at every reply position.

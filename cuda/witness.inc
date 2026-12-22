@@ -49,8 +49,92 @@ extern "C" int g_tab(E* out, u64 n, const E* tbl, u64 len, int sh) {
     k_tab<<<GRID(n)>>>(out, n, t, sh, len - 1);
     return 0;
 }
-__global__ void k_le(E* out, u64 n, int tb) { u64 x = ID, m = (1ULL << tb) - 1; if (x < n) out[x] = {(x & m) <= ((x >> tb) & m) ? 1ULL : 0ULL, 0}; }
-extern "C" int g_le(E* out, u64 n, int tb) { k_le<<<GRID(n)>>>(out, n, tb); return 0; }
+// Folded attention tensors (ctx.rs `Shape::Fold`): padded index of entry y of the squares
+// [p][i][j] (diag = 0) or of the diagonals [p][i] (diag = 1)
+HD u64 fold_src(u64 y, int tb, int diag) {
+    u64 m = (1ULL << tb) - 1;
+    if (diag) { u64 i = y & m; return i | i << tb | 1ULL << (2 * tb) | (y >> tb) << (2 * tb + 1); }
+    u64 j = y & m, i = (y >> tb) & m, p = (y >> (2 * tb)) << (2 * tb + 1);
+    return j <= i ? j | i << tb | p : (~j & m) | (~i & m) << tb | 1ULL << (2 * tb) | p;
+}
+static const E* eq_dev(const E* p, int n, E scale) {
+    std::vector<E> t;
+    eq_host(p, n, t);
+    for (auto& x : t) x = emul(x, scale);
+    return (const E*)scratch(t.data(), t.size() * sizeof(E));
+}
+__global__ void k_fold_tab(E* out, u64 n, int tb, const E* ej, const E* ei, const E* ep, const E* di, const E* dp) {
+    u64 x = ID, m = (1ULL << tb) - 1;
+    if (x >= n) return;
+    u64 j = x & m, i = (x >> tb) & m, h = x >> (2 * tb);
+    E v = {0, 0};
+    if (j <= i) {
+        if (!(h & 1)) v = emul(emul(ej[j], ei[i]), ep[h >> 1]);
+        else if (j < i) v = emul(emul(ej[~j & m], ei[~i & m]), ep[h >> 1]);
+        else v = emul(di[i], dp[h >> 1]);
+    }
+    out[x] = v;
+}
+// eq(sq, square entry of x) + c eq(di, diagonal entry of x), 0 where x is not stored
+extern "C" int g_fold_tab(E* out, u64 n, int tb, int hb, const E* sq, const E* di, const E* c) {
+    E one = {1, 0};
+    ring_need(((4ULL << tb) + (2ULL << hb)) * sizeof(E) + 512);
+    const E *a = eq_dev(sq, tb, one), *b = eq_dev(sq + tb, tb, one), *p = eq_dev(sq + 2 * tb, hb - 1, one), *d = eq_dev(di, tb, one), *q = eq_dev(di + tb, hb - 1, *c);
+    if (!(a && b && p && d && q)) return 1;
+    k_fold_tab<<<GRID(n)>>>(out, n, tb, a, b, p, d, q);
+    return 0;
+}
+__global__ void k_fold_claims(E* w, u64 n, u64 base, int tb, int diag, int nc, const E* const* tabs) {
+    u64 y = ID;
+    if (y >= n) return;
+    u64 x = fold_src(base + y, tb, diag), m = (1ULL << tb) - 1;
+    E v = w[y];
+    for (int c = 0; c < nc; c++) v = eadd(v, emul(emul(tabs[3 * c][x & m], tabs[3 * c + 1][(x >> tb) & m]), tabs[3 * c + 2][x >> (2 * tb)]));
+    w[y] = v;
+}
+// w[y] += sum_c scale_c eq(pt_c, padded index of entry base + y)
+extern "C" int g_fold_claims(E* w, u64 n, u64 base, int tb, int hb, int diag, int nc, const E* pts, const E* scale) {
+    std::vector<const E*> t;
+    ring_need(nc * (((2ULL << tb) + (1ULL << hb)) * sizeof(E) + 256) + 128);
+    for (int c = 0; c < nc; c++) {
+        const E* p = pts + c * (2 * tb + hb);
+        t.push_back(eq_dev(p, tb, {1, 0}));
+        t.push_back(eq_dev(p + tb, tb, {1, 0}));
+        t.push_back(eq_dev(p + 2 * tb, hb, scale[c]));
+        if (!(t[3 * c] && t[3 * c + 1] && t[3 * c + 2])) return 1;
+    }
+    const E* const* d = (const E* const*)scratch(t.data(), t.size() * sizeof(E*));
+    k_fold_claims<<<GRID(n)>>>(w, n, base, tb, diag, nc, d);
+    return 0;
+}
+__global__ void k_pack(Src s, u64* out, u64 n) { u64 y = ID; if (y < n) out[y] = s.p[gat(s, y)]; }
+// out[y] = p[gather(y)]
+extern "C" int g_pack(const Src* s, u64* out, u64 n) { k_pack<<<GRID(n)>>>(*s, out, n); return 0; }
+__global__ void k_pack_fold(const u64* d, u64* out, u64 n, u64 base, int tb, int diag) { u64 y = ID; if (y < n) out[y] = d[fold_src(base + y, tb, diag)]; }
+extern "C" int g_pack_fold(const u64* d, u64* out, u64 n, u64 base, int tb, int diag) { k_pack_fold<<<GRID(n)>>>(d, out, n, base, tb, diag); return 0; }
+__global__ void k_evals(const u64* const* f, int nf, u64 n, Eq2 eq, E* out) {
+    E acc[MAXK];
+    for (int k = 0; k < nf; k++) acc[k] = {0, 0};
+    EACH(i, n) {
+        E e = eq_at(eq, i);
+        for (int k = 0; k < nf; k++) { u64 v = f[k][i]; if (v) acc[k] = eadd(acc[k], emulf(e, v)); }
+    }
+    block_sum(acc, nf, out);
+}
+// the multilinear extensions of nf tensors of 2^bits values at pt
+extern "C" int g_evals(const u64* const* f, int nf, int bits, const E* pt, E* out) {
+    Eq2 e;
+    if (sum_init()) return 1;
+    for (int k = 0; k < nf; k += MAXK) {
+        if (eq2(pt, bits, &e)) return 1;
+        int m = nf - k < MAXK ? nf - k : MAXK;
+        ring_need(256);
+        const u64* const* d = (const u64* const*)scratch(f + k, m * sizeof(u64*));
+        k_evals<<<NB, T>>>(d, m, 1ULL << bits, e, d_sum);
+        if (sum_out(m, out + k)) return 1;
+    }
+    return 0;
+}
 __global__ void k_eval(const u64* f, u64 n, Eq2 eq, E* out) {
     E acc[1] = {{0, 0}};
     EACH(i, n) if (f[i]) acc[0] = eadd(acc[0], emulf(eq_at(eq, i), f[i]));
@@ -205,13 +289,18 @@ extern "C" int g_matmul(const u64* a, const u64* w, const u64* b, u64* y, u64* r
     return 0;
 }
 
-struct AttC { int tb, db, dhb, ks, ky, pr; };
+struct AttC { int tb, db, dhb, ks, ky, pr, hcov, denpad; };
 // one block per row (h, i): scores, first arg-max, u, rs, o, ex, den, R, rR
 __global__ void k_softmax(const u64* q, const u64* k, const u64* EX, u64* const* o, AttC c, u32* bad) {
     __shared__ i64 best[T], pos[T], sum[T];
     u64 row = blockIdx.x, t = 1ULL << c.tb, i = row & (t - 1);
     i64 bm = LLONG_MIN, bj = 0;
     u64 base = row << c.tb;
+    if ((row >> c.tb) >= (u64)c.hcov) {  // a head that is not stored: zeros, constant denominator
+        for (u64 j = threadIdx.x; j < t; j += T) for (int k = 0; k < 4; k++) o[k][base + j] = 0;
+        if (threadIdx.x == 0) { o[4][row] = 0; o[5][row] = c.denpad; o[6][row] = (1LL << c.pr) / c.denpad; o[7][row] = (1LL << c.pr) % c.denpad; }
+        return;
+    }
     for (u64 j = threadIdx.x; j <= i; j += T) {
         i64 s = score(q, k, base + j, c.tb, c.db, c.dhb);
         o[0][base + j] = (u64)s;  // u's slot holds the raw score until the maximum is known
@@ -227,14 +316,14 @@ __global__ void k_softmax(const u64* q, const u64* k, const u64* EX, u64* const*
     bm = best[0]; bj = pos[0];
     i64 sm = 0;
     for (u64 j = threadIdx.x; j < t; j += T) {
-        i64 u = 65535, r = 0;
+        i64 u = 0, r = 0;
         if (j <= i) {
             i64 d = bm - (i64)o[0][base + j];
             u = d >> c.ks;
             r = d - (u << c.ks);
             if (u > 65535) { atomicAdd(bad, 1u); u = 65535; }
         }
-        u64 e = EX[u];
+        u64 e = j <= i ? EX[u] : 0;  // zeros above the diagonal
         o[0][base + j] = u; o[1][base + j] = r; o[2][base + j] = j == (u64)bj; o[3][base + j] = e;
         sm += e;
     }
@@ -267,10 +356,11 @@ extern "C" int g_attention(const u64* q, const u64* k, const u64* v, const u64* 
     return 0;
 }
 
-__global__ void k_logit_d(const double* acc, const u64* bh, const u32* y, const u64* g, u64* d, int vb, int cb, u64 vreal, i64 big, u32* bad) {
+__global__ void k_logit_d(const double* acc, const u64* bh, const u32* y, const u64* g, u64* d, int vb, int cb, u64 vreal, u64 vcov, i64 big, u32* bad) {
     u64 x = ID;
     if (x >= (1ULL << (vb + cb))) return;
     u64 i = x >> vb, v = x & ((1ULL << vb) - 1);
+    if (v >= vcov) { d[x] = 0; return; }  // not stored
     i64 lg = (i64)acc[x] + to_i(bh[v]) - (v >= vreal ? big : 0);
     i64 e = to_i(g[i]) - lg - (v < y[i] ? 1 : 0);
     BAD(e < 0 || e >= (1LL << 48));
@@ -281,7 +371,7 @@ __global__ void k_logit_g(const double* acc, const u64* bh, const u32* y, u64* g
     if (i < (1ULL << cb)) g[i] = of_i((i64)acc[(i << vb) + y[i]] + to_i(bh[y[i]]));
 }
 // g[i] = logit of the reply token, d[i, v] = g[i] - logit(v) - [v < y_i]; negative d: not the arg-max
-extern "C" int g_logits(const u64* wsel, const u64* wh, const u64* bh, const u32* y, u64* g, u64* d, int cb, int vb, int db, u64 vreal, i64 big) {
+extern "C" int g_logits(const u64* wsel, const u64* wh, const u64* bh, const u32* y, u64* g, u64* d, int cb, int vb, int db, u64 vreal, u64 vcov, i64 big) {
     u64 na = 1ULL << (cb + db), nw = 1ULL << (vb + db), ny = 1ULL << (cb + vb);
     double *da, *dw, *dy;
     CK(cudaMallocAsync(&da, na * 8, 0)); CK(cudaMallocAsync(&dw, nw * 8, 0)); CK(cudaMallocAsync(&dy, ny * 8, 0));
@@ -291,7 +381,7 @@ extern "C" int g_logits(const u64* wsel, const u64* wh, const u64* bh, const u32
     CB(cublasDgemm(blas(), CUBLAS_OP_T, CUBLAS_OP_N, 1 << vb, 1 << cb, 1 << db, &one, dw, 1 << db, da, 1 << db, &zero, dy, 1 << vb));
     const u32* ty = (const u32*)scratch(y, 4ULL << cb);
     k_logit_g<<<GRID(1ULL << cb)>>>(dy, bh, ty, g, vb, cb);
-    k_logit_d<<<GRID(ny)>>>(dy, bh, ty, g, d, vb, cb, vreal, big, d_bad);
+    k_logit_d<<<GRID(ny)>>>(dy, bh, ty, g, d, vb, cb, vreal, vcov, big, d_bad);
     CK(cudaFreeAsync(da, 0)); CK(cudaFreeAsync(dw, 0)); CK(cudaFreeAsync(dy, 0));
     return 0;
 }

@@ -320,7 +320,8 @@ fn main() {
             run(m, toks, out.as_deref(), reps, a.iter().any(|x| x == "--negatives"));
         }
         Some("sweep") => {
-            // every witness tensor, changed by one at three positions; the verifier must reject
+            // every witness tensor, changed by one at three positions; the verifier must reject.
+            // Some positions are not stored: a change there may leave the honest proof as it was
             use std::sync::atomic::Ordering::Relaxed;
             let m = model::tiny_model(flag("--seed").map(|x| x.parse().unwrap()).unwrap_or(1));
             let prompt: Vec<usize> = (0..m.cfg.prompt).map(|i| (i * 7 + 3) % m.cfg.v_real).collect();
@@ -329,9 +330,10 @@ fn main() {
             let fwd = m.forward(&toks).ok().unwrap();
             let mut names: Vec<String> = fwd.keys().cloned().collect();
             names.sort();
-            let mut wc = protocol::commit_weights(&m, &sp);
+            let (honest, _, mut wc) = protocol::prove(&m, &sp, protocol::commit_weights(&m, &sp), &toks).expect("honest prover");
+            let honest = bfp::io::encode(&honest);
             let root = wc.root;
-            let (mut rej, mut acc) = (0, vec![]);
+            let (mut rej, mut same, mut acc) = (0, 0, vec![]);
             for n in &names {
                 let len = fwd[n].len();
                 for idx in [0, len / 2 + 1, len - 1] {
@@ -342,22 +344,22 @@ fn main() {
                     wc = w2;
                     match protocol::verify(&m, &sp, &root, &toks, &pf) {
                         Err(_) => rej += 1,
+                        Ok(()) if bfp::io::encode(&pf) == honest => same += 1,
                         Ok(()) => acc.push(format!("{n}[{idx}]")),
                     }
                 }
             }
-            println!("sweep: {} tensors x 3 positions: {rej} rejected, {} accepted: {:?}", names.len(), acc.len(), acc);
+            println!("sweep: {} tensors x 3 positions: {rej} rejected, {same} unchanged (the honest proof), {} accepted: {:?}", names.len(), acc.len(), acc);
+            std::process::exit(!acc.is_empty() as i32);
         }
         Some("spec") => {
             let m = model::load_gpt2(&a[2]);
             let sp = spec(&m);
-            let mut used = [0usize; 3];
-            for d in &sp.tensors {
-                used[d.commit] += 1 << d.bits;
-            }
-            println!("tensors {}, lookups {}, nbits {:?}, used {:?}", sp.tensors.len(), sp.lookups.len(), sp.nbits, used);
-            let rows: u64 = sp.lookups.iter().map(|l| 1u64 << l.bits).sum();
-            println!("lookup rows {rows} (2^{:.2})", (rows as f64).log2());
+            let (place, nt) = bfp::ctx::merged_layout(&sp);
+            let rows: usize = place.iter().map(|p| 1usize << p.bits).sum();
+            println!("tensors {}, lookups {}, nbits {:?}", sp.tensors.len(), sp.lookups.len(), sp.nbits);
+            println!("stored {:?} of {:?} entries (weights, witness, virtual)", [0, 1, 2].map(|c| sp.used(c)), [sp.used(0), sp.size(1), sp.size(2)]);
+            println!("lookup rows {rows} (tree 2^{nt})");
         }
         _ => eprintln!("usage: bfp tiny [--seed N] | bfp gpt2 DIR [--window I] [--reps N] [--negatives] [--out FILE]"),
     }

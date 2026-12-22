@@ -24,9 +24,9 @@ proof. It needs no weights and no GPU.
 flowchart LR
   W["Weights fingerprint<br/>(Merkle root, published once)"]
   T["Prompt + reply<br/>512 + 512 tokens"]
-  subgraph P["Prover: one H100, about 2.6 s"]
+  subgraph P["Prover: one H100, about 2 s"]
     direction LR
-    P1["1. Run the<br/>integer model"] --> P2["2. Seal every number<br/>(~1 billion values)"] --> P3["3. Check the arithmetic<br/>at random points"] --> P4["4. Open the seals<br/>(folds + 120 spot checks)"]
+    P1["1. Run the<br/>integer model"] --> P2["2. Seal every number<br/>(~520 million values)"] --> P3["3. Check the arithmetic<br/>at random points"] --> P4["4. Open the seals<br/>(folds + 120 spot checks)"]
   end
   W --> P1
   T --> P1
@@ -41,9 +41,10 @@ flowchart LR
    weights, 16-bit activations, and lookup tables for the softmax exponential and GELU. Every step is
    then exact arithmetic a proof can pin down. The copy agrees with fp32 GPT-2's top token at
    99.4 to 100% of positions.
-2. **Seal every number.** The prover runs the model once and keeps the intermediate values,
-   about 1 billion of them. Values that follow from others (remainders, lowest limbs) are not sealed;
-   the layer equations pin them down. It encodes the rest with a Reed–Solomon code and hashes them into a Merkle root.
+2. **Seal every number.** The prover runs the model once and seals about 520 million
+   intermediate values. Values that follow from others (remainders, lowest limbs) are not sealed, because
+   the layer equations pin them down. Neither are entries the model never uses, such as attention scores
+   for later tokens: the verifier fills those in with public constants. It encodes the rest with a Reed–Solomon code and hashes them into a Merkle root.
 3. **Check the arithmetic at random points.** Sumcheck turns "every multiplication in this matrix
    product is right" into one equation at a random point. Non-linear steps (exp, GELU, range limits,
    arg-max) are lookups into public tables, all 753 of them checked at once with LogUp-GKR.
@@ -80,26 +81,26 @@ flowchart LR
 Limbs: a large number is written as pieces of at most 18 bits, so each piece can be checked against a
 table that lists exactly the allowed values for its width. Any failing step means reject; all six passing means accept.
 
-## Results (GPT-2, 1,024-token window, v8, rate 1/4)
+## Results (GPT-2, 1,024-token window, v9, rate 1/4)
 
 Development runs on one H100 host (20 CPU cores, 235 GB RAM), wall time. zkvm-inference's figures are
 its row on the inferenceproofs.ai board (GPT-2 rung, one H200, read in December 2026), shown for
 context only. The units differ (wall seconds against GPU-seconds) and baby-flash-prove has not run in
 the board's harness, so this is not a ranking.
 
-| Per request | zkvm-inference (board) | baby-flash-prove v8 |
+| Per request | zkvm-inference (board) | baby-flash-prove v9 |
 |---|---|---|
-| Proving | 63.41 GPU-s | 2.60 to 2.63 s wall over the rung's 15 prompts, one process each; about 2.45 s once warm |
-| Whole prover process (load, commit weights, prove) | | 5.6 s wall (n = 3) |
-| Proof size | 1.277 MB | about 0.96 MB |
+| Proving | 63.41 GPU-s | 2.01 to 2.07 s wall over the rung's 15 prompts, one process each; about 1.9 s once warm |
+| Whole prover process (load, commit weights, prove) | | 4.9 to 5.1 s wall (n = 15) |
+| Proof size | 1.277 MB | 0.93 to 0.94 MB |
 | Verify (CPU) | 0.215 s | 0.08 s, 20 CPUs; 0.16 s on one thread |
-| Peak host memory | 38.94 GiB | 6.4 GB, plus most of the H100's 80 GB |
+| Peak host memory | 38.94 GiB | 6.4 GB, plus about 56 GB on the GPU |
 
 Verifying under `strace` takes 3.5 to 3.8 s with 20 threads: that is tracing overhead, and it is why the
 v6 check records below show 3.1 to 3.9 s. In those same records, 11 of the 15 v6 proofs took 81 to
 82 s and the last four 115 to 125 s; the cause was not found.
 
-Rate 1/2 (`BFP_RATE=1`) trades size for speed: 1.92 s warm and 1.29 MB (window 0, n = 5).
+Rate 1/2 (`BFP_RATE=1`) trades size for speed: 1.63 s warm and 1.26 MB (window 0, n = 5).
 
 ### How it got there
 
@@ -115,6 +116,7 @@ Rate 1/2 (`BFP_RATE=1`) trades size for speed: 1.92 s warm and 1.29 MB (window 0
 | v8: values fixed by others are no longer sealed (1,680M to 974M values); exact range table | 61.8 s | 0.95 MB |
 | Commitment, lookups and openings on the GPU | 33.0 s | 0.95 MB |
 | Witness and layer equations on the GPU; faster NTT | 2.6 s | 0.95 MB |
+| v9: unused entries are no longer sealed or looked up (974M to 518M values) | 2.0 s | 0.94 MB |
 
 Each step changes how the prover works, not what it proves. The GPU and CPU provers gave the same proof
 bytes on window 0. v4 (a zero-knowledge variant of v3b,
@@ -131,8 +133,8 @@ changes to every tensor, limb, lookup count and reply token. Do not rely on v6 p
 
 ## The six checks, run locally (v6)
 
-These records are of v6 and have not been rerun on v8. The integer model is unchanged, so FIDELITY
-carries over. On v8, all 15 prompts were proved and accepted, and P1, a wrong reply and three cheating
+These records are of v6 and have not been rerun on v9. The integer model is unchanged, so FIDELITY
+carries over. On v9, all 15 prompts were proved and accepted, and P1, a wrong reply and three cheating
 provers were refused.
 
 We ran the six checks of the benchmark's STANDARD.md §6 ourselves: the GPT-2 rung's 3 prompt
@@ -153,7 +155,7 @@ not run on the board's hardware profiles, nothing in the board's `results/`.
 
 ## Guarantees, by our own reading of the benchmark's §8
 
-| Criterion | baby-flash-prove v8 | Why |
+| Criterion | baby-flash-prove v9 | Why |
 |---|---|---|
 | Integrity | Partly met | stated bound 2^−100.4 for any prover, every term ≥ 101.4 bits, enforced by the verifier; basis not proved |
 | Confidentiality | Not met | no zero knowledge: the proof leaks values derived from the weights |
@@ -182,10 +184,10 @@ uv sync                                     # Python: torch, transformers, numpy
 uv run python py/calibrate.py               # integer model -> runs/calib/q.npz
 uv run python py/export.py                  # -> runs/calib/ (model.json, weights)
 cargo build --release                       # CPU; add --features cuda for the GPU prover
-BFP_GPU=1 ./target/release/bfp gpt2 runs/calib --window 0 --reps 3 --negatives --out runs/v8.json
+BFP_GPU=1 ./target/release/bfp gpt2 runs/calib --window 0 --reps 3 --negatives --out runs/v9.json
 ```
 
 `bfp prove-file` / `bfp verify-file` write and check standalone proof files; `verify-file` needs
 only `public.json`, the weights root, the tokens and the proof. On the GPU,
-GPT-2 proving needs an 80 GB card. The CPU prover gives the same proof but takes minutes (376 s on
-20 cores).
+GPT-2 proving uses about 56 GB of card memory (tested only on an 80 GB H100). The CPU prover gives the same proof but takes minutes (223 s on
+20 cores, one run).

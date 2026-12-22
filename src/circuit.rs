@@ -7,7 +7,7 @@
 
 use crate::ctx::*;
 use crate::field::{E, F};
-use crate::mle::{eq_eval, eq_index, eq_table, le_eval, lt_const_eval};
+use crate::mle::{eq_eval, eq_index, eq_table, lt_const_eval};
 use crate::model::{Cfg, Model, weight_shapes};
 use crate::sumcheck::{Res, Tab, Term, check, eval_terms, term};
 use rayon::prelude::*;
@@ -43,20 +43,23 @@ pub fn spec(m: &Model) -> Spec {
         sp.t(&n, b, WT);
     }
     let act = tb + db;
-    sp.t("x0", act, W1);
+    // only the used columns, neurons, heads and vocabulary entries are stored
+    let (dc, fc) = (cols(db, c.d_real), cols(fb, c.f_real()));
+    let att = { let (t, m) = c.pair_trim(); Shape::Fold { tb, t, m } };
+    sp.ts("x0", act, W1, dc, 0);
     for l in 0..c.layers {
         let p = format!("l{l}");
         let s = &m.shifts[l];
         ln_spec(&mut sp, c, &format!("{p}.ln1"));
         for (n, k) in [("q", s.kq), ("k", s.kk), ("v", s.kv)] {
-            rq_spec(&mut sp, &format!("{p}.{n}"), act, k, 16);
+            rq_spec(&mut sp, &format!("{p}.{n}"), act, k, 16, dc);
         }
         let na = 2 * tb + hb;
         for n in ["u", "o", "ex"] {
-            sp.t(&format!("{p}.{n}"), na, W1);
+            sp.ts(&format!("{p}.{n}"), na, W1, att, 0);
         }
         // rs = [j <= i] (mx - acc - 2^ks u): determined, so virtual
-        sp.t(&format!("{p}.rs"), na, VT);
+        sp.ts(&format!("{p}.rs"), na, VT, att, 0);
         for n in ["mx", "den", "R", "rR"] {
             sp.t(&format!("{p}.{n}"), tb + hb, W1);
         }
@@ -68,29 +71,36 @@ pub fn spec(m: &Model) -> Spec {
         sp.range(&format!("{p}.R"), Lin::of(r), 23, tb + hb);
         sp.range(&format!("{p}.rR"), Lin::of(rr.clone()), 25, tb + hb);
         sp.range(&format!("{p}.den-rR"), Lin::of(den).add(-1, rr).cst(-1), 25, tb + hb);
-        rq_spec(&mut sp, &format!("{p}.y"), act, s.ky, 16);
-        rq_spec(&mut sp, &format!("{p}.ao"), act, s.ko, 22);
-        sp.t(&format!("{p}.xm"), act, W1);
+        rq_spec(&mut sp, &format!("{p}.y"), act, s.ky, 16, dc);
+        rq_spec(&mut sp, &format!("{p}.ao"), act, s.ko, 22, dc);
+        sp.ts(&format!("{p}.xm"), act, W1, dc, 0);
         ln_spec(&mut sp, c, &format!("{p}.ln2"));
-        rq_spec(&mut sp, &format!("{p}.h"), tb + fb, s.kf, 0);
-        sp.t(&format!("{p}.g"), tb + fb, W1);
+        rq_spec(&mut sp, &format!("{p}.h"), tb + fb, s.kf, 0, fc);
+        sp.ts(&format!("{p}.g"), tb + fb, W1, fc, m.gt[l][1 << 15]);
         let (h, g) = (sp.v(&format!("{p}.h")), sp.v(&format!("{p}.g")));
         sp.lookup(&format!("{p}.gelu"), 2 + l, vec![Lin::of(h).cst(1 << 15), Lin::of(g)], tb + fb);
-        rq_spec(&mut sp, &format!("{p}.mo"), act, s.kp, 22);
-        sp.t(&format!("x{}", l + 1), act, W1);
+        rq_spec(&mut sp, &format!("{p}.mo"), act, s.kp, 22, dc);
+        sp.ts(&format!("x{}", l + 1), act, W1, dc, 0);
     }
     ln_spec(&mut sp, c, "lnf");
     sp.t("g", cb, W1);
-    sp.limbs("d", LimbSrc::Aux("d".into()), 48, vb + cb);
+    sp.limbs("d", LimbSrc::Aux("d".into()), 48, vb + cb, cols(vb, c.v_real), F::ZERO);
     sp.finish();
     sp
 }
 
+/// Index bits 0 .. nb with `real` used values.
+fn cols(nb: usize, real: usize) -> Shape {
+    let (t, m) = trim(nb, real);
+    Shape::Trim { s: nb - t, t, m }
+}
+
 /// y = rq(.., k) with y signed in `ybits` bits (0: no range, a lookup bounds it) and r in [0, 2^k).
-fn rq_spec(sp: &mut Spec, y: &str, bits: usize, k: u32, ybits: usize) {
-    sp.t(y, bits, W1);
+fn rq_spec(sp: &mut Spec, y: &str, bits: usize, k: u32, ybits: usize, shape: Shape) {
+    sp.ts(y, bits, W1, shape, 0);
     // the remainder is a w + b + 2^(k-1) - 2^k y: determined, so virtual
-    sp.t(&format!("{y}.r"), bits, VT);
+    // (unused columns have a w + b = 0)
+    sp.ts(&format!("{y}.r"), bits, VT, shape, 1 << (k - 1));
     if ybits > 0 {
         let v = sp.v(y);
         sp.range(y, Lin::of(v).cst(1 << (ybits - 1)), ybits, bits);
@@ -104,8 +114,9 @@ fn ln_spec(sp: &mut Spec, c: &Cfg, p: &str) {
     for n in ["mu", "rmu", "V", "sigma", "e1", "Rc", "rho2"] {
         sp.t(&format!("{p}.{n}"), tb, W1);
     }
-    sp.t(&format!("{p}.w"), tb + db, W1);
-    sp.t(&format!("{p}.rw"), tb + db, VT);
+    let dc = cols(db, c.d_real);
+    sp.ts(&format!("{p}.w"), tb + db, W1, dc, 0);
+    sp.ts(&format!("{p}.rw"), tb + db, VT, dc, 1 << (c.k_ln - 1));
     let v = |sp: &Spec, n: &str| sp.v(&format!("{p}.{n}"));
     let (rmu, mu, sg, e1, rc, r2) = (v(sp, "rmu"), v(sp, "mu"), v(sp, "sigma"), v(sp, "e1"), v(sp, "Rc"), v(sp, "rho2"));
     sp.range(&format!("{p}.rmu"), Lin::of(rmu.clone()), 16, tb);
@@ -152,16 +163,6 @@ fn hot_tab(cx: &Ctx, vb: usize, ys: &[usize]) -> Tab {
     }
     let _ = cx;
     Tab::H(tab(n, |x| if x & ((1 << vb) - 1) == ys[x >> vb] { E::ONE } else { E::ZERO }))
-}
-
-/// [j <= i] over [h][i][j].
-fn le_tab(cx: &Ctx, n: usize, tb: usize) -> Tab {
-    #[cfg(feature = "cuda")]
-    if cx.on_gpu() {
-        return Tab::D(crate::gpu::le(n, tb));
-    }
-    let (_, t) = (cx, 1usize << tb);
-    Tab::H(tab(n, |x| if x % t <= (x >> tb) % t { E::ONE } else { E::ZERO }))
 }
 
 // ------------------------------------------------------------------ checks
@@ -240,7 +241,7 @@ fn embed(ctx: &mut Ctx, pb: &Pub) -> Res<()> {
 
 /// y = rq(a W + b, k): a is T x 2^kb, W is 2^kb x 2^nb, y is T x 2^nb.
 #[allow(clippy::too_many_arguments)]
-fn rq_matmul(ctx: &mut Ctx, c: &Cfg, a: &str, kb: usize, w: &str, b: &str, y: &str, nb: usize, k: u32) -> Res<()> {
+fn rq_matmul(ctx: &mut Ctx, _: &Cfg, a: &str, kb: usize, w: &str, b: &str, y: &str, nb: usize, k: u32) -> Res<()> {
     // the claim on the virtual remainder, at the point its range lookup chose
     let (z, vr) = ctx.take(&format!("{y}.r"))?;
     let (zn, zi) = z.split_at(nb);
@@ -252,6 +253,11 @@ fn rq_matmul(ctx: &mut Ctx, c: &Cfg, a: &str, kb: usize, w: &str, b: &str, y: &s
     let va = ctx.claim(ai, &cat(&rho, zi))?;
     let vw = ctx.claim(wi, &cat(zn, &rho))?;
     check(fin == va * vw, &format!("matmul {y}"))
+}
+
+/// [x < c], c up to 2^n.
+fn stored(p: &[E], c: usize) -> E {
+    if c == 1 << p.len() { E::ONE } else { lt_const_eval(p, c) }
 }
 
 fn layernorm(ctx: &mut Ctx, c: &Cfg, p: &str, x: &str) -> Res<()> {
@@ -350,25 +356,21 @@ fn attention(ctx: &mut Ctx, c: &Cfg, p: &str, ks: u32, ky: u32) -> Res<()> {
     let nm = |s: &str| format!("{p}.{s}");
     let (qi, ki, vi) = (ctx.spec.id(&nm("q")), ctx.spec.id(&nm("k")), ctx.spec.id(&nm("v")));
     // 1. softmax rows: u, rs from mx - acc on the causal part; o selects one arg-max per row
-    // the masked remainder's value at z is the claim on the virtual rs; the rest are zero-checks
-    let (z, vrs) = ctx.take(&nm("rs"))?;
-    let g = ctx.ch.challenge();
-    let (g2, g3, g4) = (g * g, g * g * g, g * g * g * g);
-    // tables: 0 eq, 1 mask, 2 mx, 3 acc, 4 u, 5 o
+    // the claims on the virtual rs (the remainders) weigh the stored entries, which are exactly the
+    // causal ones; the zero-checks on o use the same weights. Entries above the diagonal are
+    // public zeros
+    let [(z, vsq), (zd, vdi)] = ctx.take_fold(&nm("rs"))?;
+    let (cd, g) = (ctx.ch.challenge(), ctx.ch.challenge());
+    let g2 = g * g;
+    // tables: 0 weights, 1 mx, 2 acc, 3 u, 4 o
     let terms = vec![
-        term(E::ONE, &[0, 1, 2]),
-        term(-E::ONE, &[0, 1, 3]),
-        term(-p2(ks), &[0, 1, 4]),
-        term(g, &[0, 4]),
-        term(-g, &[0, 1, 4]),
-        term(-g * ef(65535), &[0]),
-        term(g * ef(65535), &[0, 1]),
-        term(g2, &[0, 5, 5]),
-        term(-g2, &[0, 5]),
-        term(g3, &[0, 5, 2]),
-        term(-g3, &[0, 5, 3]),
-        term(g4, &[0, 5]),
-        term(-g4, &[0, 5, 1]),
+        term(E::ONE, &[0, 1]),
+        term(-E::ONE, &[0, 2]),
+        term(-p2(ks), &[0, 3]),
+        term(g, &[0, 4, 4]),
+        term(-g, &[0, 4]),
+        term(g2, &[0, 4, 1]),
+        term(-g2, &[0, 4, 2]),
     ];
     let mxv = ctx.spec.vm(&nm("mx"), &seq(tb, tb + hb));
     // acc[j, i, h] = sum_c q[i, h, c] k[j, h, c]: per (h, i), a row of t dot products
@@ -390,14 +392,14 @@ fn attention(ctx: &mut Ctx, c: &Cfg, p: &str, ks: u32, ky: u32) -> Res<()> {
         });
         Tab::H(out)
     };
-    let (rho, fin, finals) = ctx.sc_eq(
-        &z,
+    let (rho, fin, finals) = ctx.sc_keep(
+        n,
         3,
-        vrs,
+        vsq + cd * vdi,
         |cx| {
             let acc = acc_tab(cx);
             vec![
-                le_tab(cx, n, tb),
+                cx.fold_tab(n, tb, &z, &zd, cd),
                 cx.view_tab(&mxv, n),
                 acc,
                 cx.view_tab(&cx.spec.v(&nm("u")), n),
@@ -408,10 +410,9 @@ fn attention(ctx: &mut Ctx, c: &Cfg, p: &str, ks: u32, ky: u32) -> Res<()> {
     )?;
     let (rj, rest) = rho.split_at(tb);
     let (ri, rh) = rest.split_at(tb);
-    let vacc = ctx.ch.msg(|| finals[3])?;
+    let vacc = ctx.ch.msg(|| finals[2])?;
     let vals = [
-        eq_eval(&z, &rho),
-        le_eval(rj, ri),
+        Ctx::fold_tab_eval(tb, &z, &zd, cd, &rho),
         ctx.claim_n(&nm("mx"), &cat(ri, rh))?,
         vacc,
         ctx.claim_n(&nm("u"), &rho)?,
@@ -429,15 +430,15 @@ fn attention(ctx: &mut Ctx, c: &Cfg, p: &str, ks: u32, ky: u32) -> Res<()> {
     let vq = ctx.claim(qi, &cat(&sg, ri))?;
     let vk = ctx.claim(ki, &cat(&sg, rj))?;
     check(fin == eq_eval(rh, &sg[dhb..]) * vq * vk, &format!("scores {p}"))?;
-    // 2. each row selects exactly one entry
+    // 2. each row of a stored head selects exactly one entry
     let z2 = ctx.rand(tb + hb);
     let vo = ctx.claim_n(&nm("o"), &cat(&halfs(tb), &z2))?;
-    check(vo * p2(tb as u32) == E::ONE, &format!("one arg-max per row {p}"))?;
-    // 3. den = sum_j ex
+    check(vo * p2(tb as u32) == stored(&z2[tb..], c.h_cov()), &format!("one arg-max per row {p}"))?;
+    // 3. den = sum_j ex; heads that are not stored have a constant denominator
     let z3 = ctx.rand(tb + hb);
     let vd = ctx.claim_n(&nm("den"), &z3)?;
     let ve = ctx.claim_n(&nm("ex"), &cat(&halfs(tb), &z3))?;
-    check(vd == ve * p2(tb as u32), &format!("softmax denominators {p}"))?;
+    check(vd == ve * p2(tb as u32) + (E::ONE - stored(&z3[tb..], c.h_cov())) * ef(crate::model::DEN_PAD), &format!("softmax denominators {p}"))?;
     // 4. R den + rR = 2^PR
     let z4 = ctx.rand(tb + hb);
     let terms = vec![term(E::ONE, &[0, 1, 2]), term(E::ONE, &[0, 3]), term(-p2(c.pr), &[0])];
@@ -513,7 +514,7 @@ fn attention(ctx: &mut Ctx, c: &Cfg, p: &str, ks: u32, ky: u32) -> Res<()> {
         3,
         vz,
         |cx| {
-            // ex is 0 above the diagonal's EX[65535] = 0, so summing over every row i is exact
+            // ex is 0 above the diagonal, so summing over every row i is exact
             let exf = cx.contract(exi, tb, &eq_table(ri));
             // by [h][j], from v's rows [j][h][c]
             let vr = cx.contract(vi, 0, &eq_table(rc));
@@ -535,7 +536,8 @@ fn logits(ctx: &mut Ctx, pb: &Pub) -> Res<()> {
     let r0 = c.chk_start();
     let ys: Vec<usize> = (0..1usize << cb).map(|ip| pb.toks[r0 + ip + 1]).collect();
     let limbs: Vec<String> = (0..3).map(|j| format!("d.lb{j}")).collect();
-    // d = g - (acc + bh - BIG pad) - [v < y], acc = w_f[r0 + i'] Wh^T
+    // d = g - (acc + bh - BIG pad) - [v < y] for the stored v, acc = w_f[r0 + i'] Wh^T; beyond them
+    // every term is 0 (v_real <= v_cov, and Wh and bh are padded with zeros)
     let z = ctx.rand(vb + cb);
     let (zv, zi) = z.split_at(vb);
     let mut vd = E::ZERO;
@@ -544,10 +546,11 @@ fn logits(ctx: &mut Ctx, pb: &Pub) -> Res<()> {
     }
     let vg = ctx.claim_n("g", zi)?;
     let vbh = ctx.claim_n("bh", zv)?;
-    let vpad = E::ONE - lt_const_eval(zv, c.v_real);
+    let vcov = stored(zv, c.v_cov());
+    let vpad = vcov - lt_const_eval(zv, c.v_real);
     let ei = eq_table(zi);
     let vlt = ys.iter().enumerate().fold(E::ZERO, |a, (ip, &y)| a + ei[ip] * lt_const_eval(zv, y));
-    let target = vg - vd - vbh + vpad * E::from_i64(c.big) - vlt;
+    let target = vg * vcov - vd - vbh + vpad * E::from_i64(c.big) - vlt;
     let n = db + tb;
     let (wfi, whi) = (ctx.spec.id("lnf.w"), ctx.spec.id("Wh"));
     let sel = |ri: usize| -> E { if ri >= r0 && ri - r0 < 1 << cb { ei[ri - r0] } else { E::ZERO } };
