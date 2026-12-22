@@ -190,4 +190,4 @@ BFP_GPU=1 ./target/release/bfp gpt2 runs/calib --window 0 --reps 3 --negatives -
 `bfp prove-file` / `bfp verify-file` write and check standalone proof files; `verify-file` needs
 only `public.json`, the weights root, the tokens and the proof. On the GPU,
 GPT-2 proving uses about 56 GB of card memory (tested only on an 80 GB H100). The CPU prover gives the same proof but takes minutes (223 s on
-20 cores, one run).
+20 cores, one run on a busy host).
