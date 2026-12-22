@@ -1,15 +1,15 @@
 #!/bin/bash
-# Variants differ in one mechanism each (STANDARD-style: n = 3 proofs per variant, same window).
+# N proofs per variant, on the same window. Needs a build with --features cuda.
 # usage: scripts/bench.sh WINDOW REPS VARIANT...
 set -u
 W=$1; N=$2; shift 2
 mkdir -p runs/bench
 for v in "$@"; do
   case $v in
-    v0) E="BFP_OPEN=col BFP_LOGUP=inv BFP_GPU=0";;  # baseline
-    v1) E="BFP_OPEN=row BFP_LOGUP=inv BFP_GPU=0";;  # + row-major opening
-    v2) E="BFP_OPEN=row BFP_LOGUP=gkr BFP_GPU=0";;  # + LogUp-GKR (no inverse commitment)
-    v3) E="BFP_OPEN=row BFP_LOGUP=gkr BFP_GPU=1";;  # + GPU Reed-Solomon encoding
+    gpu)   E="BFP_GPU=1";;               # the defaults: rate 1/4, 20 bits of proof of work
+    rate2) E="BFP_GPU=1 BFP_RATE=1";;    # rate 1/2: faster, larger proof
+    pow28) E="BFP_GPU=1 BFP_POW=28";;    # fewer queries: smaller proof
+    cpu)   E="BFP_GPU=0";;               # same proof as gpu; takes minutes
     *) echo "unknown $v"; exit 1;;
   esac
   echo "== $v ($E) $(date -u +%FT%TZ)"

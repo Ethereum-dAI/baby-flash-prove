@@ -123,9 +123,12 @@ impl MulAssign for F {
     }
 }
 
-/// Element of the quadratic extension: a + b w, w^2 = 7.
+/// Element of the quadratic extension: a + b w, w^2 = 7. Laid out as the CUDA side's
+/// `struct alignas(16) E { u64 a, b; }`, since pointers to it cross into the GPU code.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[repr(C, align(16))]
 pub struct E(pub F, pub F);
+const _: () = assert!(std::mem::size_of::<E>() == 16 && std::mem::align_of::<E>() == 16);
 
 const W: F = F(7);
 

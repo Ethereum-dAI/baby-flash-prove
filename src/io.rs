@@ -8,7 +8,7 @@ use crate::protocol::Proof;
 use crate::sumcheck::Res;
 use std::collections::HashMap;
 
-const MAGIC: &[u8; 8] = b"BFPPRF06";
+const MAGIC: &[u8; 8] = b"BFPPRF08";
 
 struct W(Vec<u8>);
 impl W {
@@ -68,8 +68,7 @@ impl R<'_> {
 
 pub fn encode(p: &Proof) -> Vec<u8> {
     let mut w = W(MAGIC.to_vec());
-    w.h(&p.roots[0]);
-    w.h(&p.roots[1]);
+    w.h(&p.root);
     w.u32(p.msgs.len());
     p.msgs.iter().for_each(|x| w.e(*x));
     w.u32(p.openings.len());
@@ -104,9 +103,9 @@ pub fn encode(p: &Proof) -> Vec<u8> {
 pub fn decode(b: &[u8]) -> Res<Proof> {
     let mut r = R(b, 0);
     if r.take(8)? != MAGIC {
-        return Err("proof: not a baby-flash-prove v6 proof".into());
+        return Err("proof: not in this version's format".into());
     }
-    let roots = [r.h()?, r.h()?];
+    let root = r.h()?;
     let n = r.n(16)?;
     let msgs = (0..n).map(|_| r.e()).collect::<Res<Vec<E>>>()?;
     let no = r.n(4)?;
@@ -143,7 +142,7 @@ pub fn decode(b: &[u8]) -> Res<Proof> {
     if r.1 != b.len() {
         return Err("proof: trailing bytes".into());
     }
-    Ok(Proof { roots, msgs, openings })
+    Ok(Proof { root, msgs, openings })
 }
 
 /// The public parameters as JSON: per-layer shifts and the softmax and GELU tables. They are
@@ -193,14 +192,59 @@ pub fn perturb(dir: &str, out: &str, tensor: &str, index: usize) -> serde_json::
         "weights_blake3_before": hex(&std::fs::read(format!("{dir}/weights.bin")).unwrap()), "weights_blake3_after": hex(&raw)})
 }
 
+/// The window of a token file {"prompt": [...], "reply": [...]}. Only the positions after
+/// `cfg.prompt` are proved to be the model's choice, so a file that splits the window anywhere else
+/// is refused: some of its reply would go unchecked.
+pub fn window(json: &str, c: &crate::model::Cfg) -> Result<Vec<usize>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("token file: {e}"))?;
+    let mut toks = vec![];
+    for (k, n) in [("prompt", c.prompt), ("reply", c.t() - c.prompt)] {
+        let l = v[k].as_array().ok_or(format!("token file: no list \"{k}\""))?;
+        if l.len() != n {
+            return Err(format!("token file: {k} has {} tokens, expected {n}", l.len()));
+        }
+        for x in l {
+            toks.push(x.as_u64().ok_or(format!("token file: {k} holds something other than token ids"))? as usize);
+        }
+    }
+    Ok(toks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same window split anywhere but at the prompt length is refused.
+    #[test]
+    fn window_split_is_checked() {
+        let c = crate::model::tiny_model(1).cfg;
+        let toks: Vec<usize> = (0..c.t()).map(|i| i % c.v_real).collect();
+        for k in 0..=c.t() {
+            let r = window(&serde_json::json!({"prompt": &toks[..k], "reply": &toks[k..]}).to_string(), &c);
+            assert_eq!(r.ok(), (k == c.prompt).then(|| toks.clone()), "split at {k}");
+        }
+        for bad in ["", "{}", "[]", r#"{"prompt": 1, "reply": []}"#] {
+            assert!(window(bad, &c).is_err(), "{bad}");
+        }
+        let mut l: Vec<i64> = vec![1; c.t() - c.prompt];
+        l[0] = -1;
+        assert!(window(&serde_json::json!({"prompt": &toks[..c.prompt], "reply": l}).to_string(), &c).is_err());
+    }
+
+    /// A softmax shift the folded range check cannot handle stops with a clear message.
+    #[test]
+    #[should_panic(expected = "needs a recalibration")]
+    fn wide_softmax_shift_is_refused() {
+        let mut m = crate::model::tiny_model(1);
+        m.shifts[0].ks = 19;
+        spec(&m);
+    }
     use crate::circuit::spec;
     use crate::protocol::{commit_weights, prove, verify};
 
     #[test]
     fn proof_bytes_round_trip() {
+        let _l = crate::sumcheck::test_lock();
         let m = crate::model::tiny_model(1);
         let sp = spec(&m);
         let prompt: Vec<usize> = (0..m.cfg.prompt).map(|i| (i * 7 + 3) % m.cfg.v_real).collect();
@@ -218,7 +262,7 @@ mod tests {
         assert!(decode(&c).is_err());
         // a flipped byte in the messages: refused by decode or by verify
         let mut d = b.clone();
-        d[8 + 64 + 4 + 3] ^= 1;
+        d[8 + 32 + 4 + 3] ^= 1;
         assert!(decode(&d).and_then(|q| verify(&m, &sp, &root, &toks, &q)).is_err());
     }
 }

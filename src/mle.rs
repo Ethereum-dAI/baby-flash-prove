@@ -99,6 +99,18 @@ pub fn le_eval(pa: &[E], pb: &[E]) -> E {
     eq + lt
 }
 
+/// sum over u < v (or u <= v) of eq(a, u) eq(b, u) eq(c, v) eq(d, v).
+pub fn tri_eval(a: &[E], b: &[E], c: &[E], d: &[E], or_equal: bool) -> E {
+    let (mut eq, mut lt) = (E::ONE, E::ZERO);
+    for i in (0..a.len()).rev() {
+        let (u1, v1) = (a[i] * b[i], c[i] * d[i]);
+        let (u0, v0) = ((E::ONE - a[i]) * (E::ONE - b[i]), (E::ONE - c[i]) * (E::ONE - d[i]));
+        lt = lt * (u0 + u1) * (v0 + v1) + eq * u0 * v1;
+        eq *= u0 * v0 + u1 * v1;
+    }
+    if or_equal { eq + lt } else { lt }
+}
+
 /// [x < c] for constant c, as a function of x over n bits; MLE at p.
 pub fn lt_const_eval(p: &[E], c: usize) -> E {
     let mut eq = E::ONE;

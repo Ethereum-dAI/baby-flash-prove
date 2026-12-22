@@ -79,6 +79,13 @@ impl Chan {
 /// Test-only: a cheating prover ignores its own failed checks and keeps going.
 pub static LENIENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Tests that set LENIENT, or that verify, hold this lock: the switch is global.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn lenient() -> bool {
     LENIENT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -114,6 +121,62 @@ pub fn interp(ev: &[E], r: E) -> E {
         acc += ev[i] * num * E::from_f(den.inv());
     }
     acc
+}
+
+/// A prover table, on the CPU or the GPU.
+pub enum Tab {
+    H(Vec<E>),
+    #[cfg(feature = "cuda")]
+    D(crate::gpu::Buf<E>),
+}
+
+/// Host tables, if they all are.
+fn host_tabs(tabs: Vec<Tab>) -> Result<Vec<Vec<E>>, Vec<Tab>> {
+    if tabs.iter().all(|t| matches!(t, Tab::H(_))) {
+        #[allow(unreachable_patterns, clippy::unnecessary_filter_map)]
+        return Ok(tabs.into_iter().filter_map(|t| match t { Tab::H(v) => Some(v), _ => None }).collect());
+    }
+    Err(tabs)
+}
+
+/// Rounds stay on the GPU while more than this many variables are left.
+#[cfg(feature = "cuda")]
+const GPU_VARS: usize = 10;
+
+/// `sumcheck_keep` for tables on either side: the same messages.
+pub fn sumcheck_tabs(ch: &mut Chan, n: usize, deg: usize, claim: E, tabs: Option<Vec<Tab>>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+    let Some(tabs) = tabs else { return sumcheck_keep(ch, n, deg, claim, None, terms) };
+    match host_tabs(tabs) {
+        Ok(h) => sumcheck_keep(ch, n, deg, claim, Some(h), terms),
+        #[cfg(feature = "cuda")]
+        Err(t) => {
+            let mut t = to_device(t);
+            // the value at 1 is the claim minus the value at 0
+            let pts: Vec<usize> = std::iter::once(0).chain(2..=deg).collect();
+            let (mut point, mut claim) = (vec![], claim);
+            while n - point.len() > GPU_VARS {
+                let mut ev = crate::gpu::round(&t, terms, &pts, None);
+                ev.insert(1, claim - ev[0]);
+                let ev = ch.msgs_n(deg + 1, || ev)?;
+                check(ev[0] + ev[1] == claim, &format!("sumcheck round {}", point.len()))?;
+                let r = ch.challenge();
+                claim = interp(&ev, r);
+                point.push(r);
+                t = t.iter().map(|b| crate::gpu::fold(b, r)).collect();
+            }
+            let h = t.iter().map(|b| b.get(0, b.n)).collect();
+            let (rest, fin, finals) = sumcheck_keep(ch, n - point.len(), deg, claim, Some(h), terms)?;
+            point.extend(rest);
+            Ok((point, fin, finals))
+        }
+        #[cfg(not(feature = "cuda"))]
+        Err(_) => unreachable!(),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn to_device(t: Vec<Tab>) -> Vec<crate::gpu::Buf<E>> {
+    t.into_iter().map(|t| match t { Tab::H(v) => crate::gpu::Buf::from(&v), Tab::D(b) => b }).collect()
 }
 
 /// Proves (or verifies) sum_x sum_t c_t prod tables(x) = claim over n variables.
@@ -170,7 +233,51 @@ pub fn sumcheck_keep(
 /// 0, 2, .., deg - 1 and h(1) comes from the claim (Gruen). The messages equal the generic
 /// sumcheck's on [eq(z), tabs..] with every term multiplied by table 0, so the verifier is the
 /// generic one. Returns (point, final claim, [eq(z, point), table finals..]).
-pub fn sumcheck_eq_prove(ch: &mut Chan, z: &[E], deg: usize, mut claim: E, mut tabs: Vec<Vec<E>>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+pub fn sumcheck_eq_prove(ch: &mut Chan, z: &[E], deg: usize, claim: E, tabs: Vec<Tab>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+    match host_tabs(tabs) {
+        Ok(h) => eq_rounds(ch, z, deg, (claim, E::ONE, vec![]), h, terms),
+        #[cfg(feature = "cuda")]
+        Err(t) => {
+            let mut t = to_device(t);
+            let pts: Vec<usize> = std::iter::once(0).chain(2..deg).collect();
+            let mut st = (claim, E::ONE, vec![]);
+            while z.len() - st.2.len() > GPU_VARS {
+                let j = st.2.len();
+                let hv = crate::gpu::round(&t, terms, &pts, Some(&z[j + 1..]));
+                let x = eq_round(ch, z[j], deg, &mut st, &hv)?;
+                t = t.iter().map(|b| crate::gpu::fold(b, x)).collect();
+            }
+            let h = t.iter().map(|b| b.get(0, b.n)).collect();
+            eq_rounds(ch, z, deg, st, h, terms)
+        }
+        #[cfg(not(feature = "cuda"))]
+        Err(_) => unreachable!(),
+    }
+}
+
+/// (claim, eq prefix, point) of a sumcheck with a split-off eq factor.
+type EqState = (E, E, Vec<E>);
+
+/// Send one round's polynomial from h at 0, 2, .., deg - 1; returns the challenge.
+fn eq_round(ch: &mut Chan, zj: E, deg: usize, (claim, pref, point): &mut EqState, hv: &[E]) -> Res<E> {
+    let h0 = hv[0];
+    let h1 = (*claim * pref.inv() - (E::ONE - zj) * h0) * zj.inv();
+    let mut h = vec![h0, h1];
+    h.extend_from_slice(&hv[1..]);
+    let eqx = |x: i64| (E::ONE - zj) * E::from_i64(1 - x) + zj * E::from_i64(x);
+    let ev: Vec<E> = (0..=deg).map(|s| *pref * eqx(s as i64) * if s < h.len() { h[s] } else { interp(&h, E::from_i64(s as i64)) }).collect();
+    let ev = ch.msgs_n(deg + 1, || ev)?;
+    check(ev[0] + ev[1] == *claim, &format!("sumcheck round {}", point.len()))?;
+    let x = ch.challenge();
+    *claim = interp(&ev, x);
+    point.push(x);
+    *pref *= (E::ONE - zj) * (E::ONE - x) + zj * x;
+    Ok(x)
+}
+
+/// The remaining rounds on the CPU, from tables folded by the point so far.
+fn eq_rounds(ch: &mut Chan, z_all: &[E], deg: usize, mut st: EqState, mut tabs: Vec<Vec<E>>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+    let z = &z_all[st.2.len()..];
     let n = z.len();
     let nt = tabs.len();
     let mut es: Vec<Vec<E>> = vec![vec![]; n];
@@ -222,32 +329,18 @@ pub fn sumcheck_eq_prove(ch: &mut Chan, z: &[E], deg: usize, mut claim: E, mut t
             })
             .reduce(|| vec![E::ZERO; np], |a, b| a.iter().zip(&b).map(|(x, y)| *x + *y).collect())
     };
-    let mut pref = E::ONE;
-    let mut point = Vec::with_capacity(n);
     for j in 0..n {
         let hv = eval(&tabs, &es[j]);
-        let zj = z[j];
-        let h0 = hv[0];
-        let h1 = (claim * pref.inv() - (E::ONE - zj) * h0) * zj.inv();
-        let mut h = vec![h0, h1];
-        h.extend_from_slice(&hv[1..]);
-        let eqx = |x: i64| (E::ONE - zj) * E::from_i64(1 - x) + zj * E::from_i64(x);
-        let ev: Vec<E> = (0..=deg).map(|s| pref * eqx(s as i64) * if s < h.len() { h[s] } else { interp(&h, E::from_i64(s as i64)) }).collect();
-        let ev = ch.msgs_n(deg + 1, || ev)?;
-        check(ev[0] + ev[1] == claim, &format!("sumcheck round {j}"))?;
-        let x = ch.challenge();
-        claim = interp(&ev, x);
-        point.push(x);
-        pref *= (E::ONE - zj) * (E::ONE - x) + zj * x;
+        let x = eq_round(ch, z[j], deg, &mut st, &hv)?;
         tabs = if tabs[0].len() >= 1 << 14 {
             tabs.into_par_iter().map(|t| crate::mle::fold(&t, x)).collect()
         } else {
             tabs.iter().map(|t| t.chunks(2).map(|c| c[0] + x * (c[1] - c[0])).collect()).collect()
         };
     }
-    let mut finals = vec![pref];
+    let mut finals = vec![st.1];
     finals.extend(tabs.iter().map(|t| t[0]));
-    Ok((point, claim, finals))
+    Ok((st.2, st.0, finals))
 }
 
 /// Fold every table with r and, in the same pass, evaluate the next round's polynomial on the
@@ -357,6 +450,7 @@ pub fn eval_terms(terms: &[Term], vals: &[E]) -> E {
 mod tests {
     #[test]
     fn grind_binds_and_checks() {
+        let _l = test_lock();
         // honest: prover grinds 10 bits, verifier with the same setting accepts and draws the same challenge
         let mut p = Chan::new(true, vec![]);
         p.grind(10).unwrap();
@@ -395,6 +489,7 @@ mod tests {
     use crate::mle::eval_e;
     #[test]
     fn product_sumcheck() {
+        let _l = test_lock();
         let n = 5;
         let a: Vec<E> = (0..32u64).map(|i| E(F(i + 1), F(2 * i))).collect();
         let b: Vec<E> = (0..32u64).map(|i| E(F(3 * i + 7), F(1))).collect();

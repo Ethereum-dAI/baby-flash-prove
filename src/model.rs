@@ -50,10 +50,11 @@ impl Cfg {
     pub fn tiny() -> Cfg {
         Cfg {
             t_bits: 4,
-            d_real: 12,
-            d_bits: 4,
+            // 6 of 8 heads used, so that every kind of trimmed tensor occurs
+            d_real: 24,
+            d_bits: 5,
             dh_bits: 2,
-            f_bits: 5,
+            f_bits: 6,
             v_real: 50,
             v_bits: 6,
             layers: 2,
@@ -87,6 +88,24 @@ impl Cfg {
     }
     pub fn hp(&self) -> usize {
         1 << self.h_bits()
+    }
+    /// Used MLP neurons: three quarters of the padded size, in GPT-2 and in the tiny model.
+    pub fn f_real(&self) -> usize {
+        self.fp() / 4 * 3
+    }
+    /// How the pairs of heads (2p, 2p + 1) are trimmed: see `ctx::Shape::Fold`.
+    pub fn pair_trim(&self) -> (usize, usize) {
+        crate::ctx::trim(self.h_bits() - 1, self.d_real.div_ceil(self.dh()).div_ceil(2))
+    }
+    /// Heads whose attention entries are stored; the others hold constants.
+    pub fn h_cov(&self) -> usize {
+        let (t, m) = self.pair_trim();
+        2 * (m << (self.h_bits() - 1 - t))
+    }
+    /// Vocabulary entries whose logit gap is stored; the others hold 0.
+    pub fn v_cov(&self) -> usize {
+        let (t, m) = crate::ctx::trim(self.v_bits, self.v_real);
+        m << (self.v_bits - t)
     }
     pub fn chk_start(&self) -> usize {
         self.prompt - 1
@@ -200,6 +219,9 @@ fn transpose(a: &[i64], r: usize, c: usize) -> Vec<i64> {
 pub type Tensors = HashMap<String, Vec<i64>>;
 
 pub struct Refuse(pub String);
+
+/// Softmax denominator of the heads whose attention entries are not stored (`Cfg::h_cov`).
+pub const DEN_PAD: i64 = 1 << 14;
 
 fn range(name: &str, v: &[i64], lo: i64, hi: i64) -> Result<(), Refuse> {
     if let Some(x) = v.iter().find(|&&x| x < lo || x >= hi) {
@@ -326,9 +348,9 @@ impl Model {
                     let mut u = vec![0i64; t * t];
                     let mut rs = vec![0i64; t * t];
                     let mut o = vec![0i64; t * t];
-                    let ex = ();
                     let mut mx = vec![0i64; t];
-                    for i in 0..t {
+                    // heads that are not stored hold zeros, as do entries above the diagonal
+                    for i in if h < c.h_cov() { 0..t } else { 0..0 } {
                         let row = &acc[i * t..(i + 1) * t];
                         let (mut bj, mut bm) = (0, row[0]);
                         for (j, &a) in row.iter().enumerate().take(i + 1) {
@@ -344,8 +366,6 @@ impl Model {
                                 let dlt = bm - row[j];
                                 u[i * t + j] = dlt >> ks;
                                 rs[i * t + j] = dlt - (u[i * t + j] << ks);
-                            } else {
-                                u[i * t + j] = 65535;
                             }
                         }
                     }
@@ -360,10 +380,10 @@ impl Model {
                 if let Some(&bad) = uh.iter().find(|&&x| !(0..65536).contains(&x)) {
                     return Err(Refuse(format!("range condition {p}.u: {bad}")));
                 }
-                let exh: Vec<i64> = uh.iter().map(|&a| self.ex[a as usize]).collect();
+                let exh: Vec<i64> = uh.iter().enumerate().map(|(x, &a)| if h < c.h_cov() && x % t <= x / t { self.ex[a as usize] } else { 0 }).collect();
                 let zh = mm(&exh, &vh, t, t, dh);
                 for i in 0..t {
-                    let dn: i64 = exh[i * t..(i + 1) * t].iter().sum();
+                    let dn: i64 = if h < c.h_cov() { exh[i * t..(i + 1) * t].iter().sum() } else { DEN_PAD };
                     den[h * t + i] = dn;
                     rr[h * t + i] = (1i64 << c.pr) / dn;
                     rrr[h * t + i] = (1i64 << c.pr) - rr[h * t + i] * dn;
@@ -450,7 +470,7 @@ impl Model {
                 return Err(Refuse(format!("token at position {} is not the integer model's top choice ({best})", r0 + ip + 1)));
             }
             gsel[ip] = lg(y);
-            for v in 0..vp {
+            for v in 0..c.v_cov() {
                 d[ip * vp + v] = gsel[ip] - lg(v) - (v < y) as i64;
             }
         }

@@ -101,7 +101,7 @@ def quantize(w, stats):
             p[f"S{nm.upper()}"] = s_out
             assert p[f"k{nm}"] >= 1
         p["ks"] = p["SQ"] + p["SK"] + 3 - RX
-        assert p["ks"] >= 0, p["ks"]
+        assert 0 <= p["ks"] <= 18, p["ks"]  # the prover's widest range on attention scores
         sy = aexp(stats[f"y{l}"])
         p["SY"] = sy
         p["ky"] = p["SV"] + PR - sy

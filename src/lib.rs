@@ -11,3 +11,5 @@ pub mod protocol;
 pub mod mech;
 pub mod soundness;
 pub mod io;
+#[cfg(feature = "cuda")]
+pub mod gpu;

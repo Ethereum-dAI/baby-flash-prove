@@ -3,7 +3,7 @@
 A small prover for one forward pass of an integer GPT-2 (124M), built to try out simplified versions of
 [FlashProve](https://github.com/anthropics/FlashProve)'s mechanisms (pinned at
 `9e2bdd8ff5bf9c62f18263d7dac189b0400b260c` for reading). It is a research toy: nothing here is
-audited, and the soundness bound below (100.3 bits on GPT-2) has no proof behind it.
+audited, and the soundness bound below (100.4 bits on GPT-2) has no proof behind it.
 
 ## Statement
 
@@ -39,26 +39,56 @@ The verifier receives the weights root from a trusted record, never from the pro
   and diverges at token 12 and token 9 on the other two. Each proof covers the integer model's own
   reply.
 
-## The proof system (v5, v6)
+## The proof system (v9)
 
 | Piece | Kept from FlashProve | Simplification |
 |---|---|---|
 | Field | 64-bit prime field (here Goldilocks) | challenges in the quadratic extension E, about 2^128 |
 | Commitment | Reed–Solomon code + Merkle tree | Basefold-style: interleaved Reed–Solomon rows, FRI folds fused with the opening sumcheck, Merkle multiproofs; no code switching, no OOD samples |
 | Fiat–Shamir | hash chain | BLAKE3 (FlashProve: BLAKE2b) |
-| Reductions | sumcheck for matmuls and products; lookups for non-linear functions | all 774 lookups in one LogUp fraction tree proved by GKR |
+| Reductions | sumcheck for matmuls and products; lookups for non-linear functions | all 753 lookups in one LogUp fraction tree proved by GKR |
 | Proof of work | yes | 20 bits before the commitment queries; 12 bits before every fold round and before the lookup challenges |
-| Hiding (zero knowledge) | masks, salts | **none** in v5 (v4 had it; see below) |
+| Hiding (zero knowledge) | masks, salts | **none** in v9 (v4 had it; see below) |
 | Policy | exact match and clipped gap | exact match only |
 | Batching | many requests per proof | one request per proof |
 | Formal proofs | Lean soundness theorem | none |
 
-Every intermediate tensor is committed in one witness commitment (W1, 2^31 values), and the weights
-have their own (W0, 2^29). Every constraint reduces to claims "committed tensor's MLE at p equals v";
+The witness commitment (W1, 2^29 values, 518M in use) holds the intermediate tensors that are not determined by others;
+the weights have their own (W0, 2^29). Every constraint reduces to claims "committed tensor's MLE at p equals v";
 one sumcheck per commitment batches them into a single opening.
 
+**Virtual tensors.** Rounding remainders, the softmax remainder and the lowest limb of each split value
+equal a formula in committed values, so they are not committed. The lookups run first and leave one claim
+on each; the layer equation that defines it then proves that claim. The verifier refuses if any claim is
+left over.
+
+**Unused entries (`Shape` in `src/ctx.rs`).** Layer equations read tensors padded to powers of two, but
+only entries in use are committed and looked up. The rest are public constants.
+- *Trimmed tensors.* Three quarters of the columns (768 of 1,024), MLP neurons (3,072 of 4,096) and pairs of
+  heads (6 of 8) are stored, and seven eighths of the vocabulary (57,344 of 65,536, which covers the 50,257
+  real entries). A trimmed tensor becomes two or three aligned blocks.
+- *Attention tensors.* `u`, `o`, `ex` and `rs` are only defined for j ≤ i. Heads 2p and 2p + 1 share one T × T
+  square: 2p on and below the diagonal, 2p + 1 above it, mirrored by (i, j) → (T−1−i, T−1−j). The diagonal of
+  2p + 1 is stored separately.
+- *Claims.* A claim on a padded tensor is a sum over its stored entries plus a constant part the verifier
+  computes. In the batched opening this only changes the public weights: eq on a block, or eq restricted to a
+  triangle, which has a closed form evaluated bit by bit (`tri_eval`).
+- *Lookups.* The blocks of a tensor sit at the same low point of the lookup tree. The prover sends the tensor's
+  value there for each stored value of the trimmed bits; those give every block's leaf value, and one more
+  random point for the trimmed bits leaves a single claim per tensor.
+- *Softmax.* The claims on the remainder `rs` weigh exactly the stored causal entries, so the softmax sumcheck
+  uses those weights in place of a causal mask. The four unused heads hold zeros and a constant denominator.
+
+**Ranges.** One public table lists the pairs (b, v) with v < 2^b for b up to 18. A range check looks up
+the constant width with the value; wider values are split into limbs of at most 18 bits. v6 instead checked
+`v * 2^(16 - b)` in [0, 2^16), which also accepts fractions mod p and was unsound.
+
+**GPU prover (`cuda/`, `src/gpu.rs`).** With `BFP_GPU=1` the witness, commitment, lookups, layer
+equations and openings run on the GPU. The witness is computed from the committed weights, while a CPU
+thread checks that they equal the model's; the prover refuses if they differ.
+
 **Commitment (`src/pcs.rs`).** A vector of 2^n values is R = 2^r rows by C = 2^c columns. Each row is
-Reed–Solomon encoded at rate 2^−BFP_RATE (on the GPU with `BFP_GPU=1`). Merkle leaf t holds all R
+Reed–Solomon encoded at rate 2^−BFP_RATE (on the GPU or CPU). Merkle leaf t holds all R
 rows at the 2^a0 positions of one coset. The opening sumcheck folds the row variables first, then
 the column variables low bit first; the prover folds the codeword with the same challenge (FRI) and
 commits the folded codeword after each group of folds. The last 2^BFP_FINAL coefficients go in the
@@ -66,18 +96,18 @@ clear. Then the prover grinds BFP_POW bits and Q queries walk every layer. Q = c
 b) with b = −log2(1 − (1 − ρ)/2) bits per query (unique decoding): with pow = 20, Q = 196 at rate 1/2
 and Q = 120 at rate 1/4.
 
-**LogUp (`src/ctx.rs`, `logup_merged`).** All lookups share one fraction tree of 2^30 leaves. Each
-lookup's block holds 1/(α − γ(table + 1) − f), padding is 1/1 and the public pad count is
+**LogUp (`src/ctx.rs`, `logup_merged`).** All lookups share one fraction tree of 2^29 leaves (497M in use). Each
+block of a lookup's entries holds 1/(α − γ(table + 1) − f), padding is 1/1 and the public pad count is
 subtracted. The table side sends one sum per table; their total must equal the root.
 
-**Prover-only speedups (no change to what is proved or checked).** Gruen's eq split in the GKR and
-eq-first sumchecks; fused fold-and-round; coset-wise folding that builds each committed layer in
-one pass; integer score tables per head; run-based index gathers; huge pages for large buffers.
+**Prover-only speedups (no change to what is proved or checked).** Everything on the GPU; Gruen's eq split in
+the GKR and eq-first sumchecks; fused fold-and-round; coset-wise folding that builds each committed
+layer in one pass; integer score tables per head.
 
 **Configuration used for the results.** The defaults with `BFP_GPU=1`; `BFP_RATE=1` for rate 1/2
 (less memory, larger proof).
 
-## Soundness: the stated bound (v6)
+## Soundness: the stated bound (v9)
 
 **Statement.** For any prover, the probability that `bfp verify` accepts a proof of a reply that is
 not the integer model's arg-max reply for the committed weights and the given prompt is at most
@@ -99,12 +129,12 @@ records the tally.
 | Queries, weights commitment | 101.4 | unique decoding: a word δ-far (δ < (1 − ρ)/2) passes one query w.p. ≤ 1 − δ; 120 queries × 0.678 + 20 bits of proof of work |
 | Queries, witness commitment | 101.4 | same |
 | Folds, weights commitment | 109.0 | proximity gaps in the unique-decoding radius (BCIKS20): a fold of a length-L codeword errs w.p. ≤ L/\|E\|; 12 bits of proof of work before every row and column round |
-| Folds, witness commitment | 107.0 | same; codewords of 2^31 |
-| Lookup identity | 110.0 | Schwartz–Zippel on the cleared LogUp identity, degree (2^30 leaves + table rows) × (columns − 1); 12 bits of proof of work before α, β and before γ |
-| Sumcheck, GKR and random points | 112.6 | Schwartz–Zippel, degree ≤ 4 per challenge drawn |
-| Claim batching | 116.6 | (claims − 1)/\|E\| per batch |
+| Folds, witness commitment | 109.0 | same; codewords of 2^29 |
+| Lookup identity | 111.0 | Schwartz–Zippel on the cleared LogUp identity, degree (2^29 leaves + table rows) × (columns − 1); 12 bits of proof of work before α, β and before γ |
+| Sumcheck, GKR and random points | 113.7 | Schwartz–Zippel, degree ≤ 4 per challenge drawn |
+| Claim batching | 117.6 | (claims − 1)/\|E\| per batch |
 | Hash collisions | 128.0 | BLAKE3, 256-bit output |
-| **Total** | **100.3** | |
+| **Total** | **100.4** | |
 
 \|E\| = p² ≈ 2^128 (Goldilocks quadratic extension).
 
@@ -129,7 +159,7 @@ model; no audit. Under STANDARD.md §8.2 a bound that is not proved grades at mo
 Results: `report/results.html` (v0–v3b), raw runs in `runs/bench/`; v5 runs are `runs/bench/final-*`.
 Snapshots of earlier versions: `runs/snapshots/` (v3b Ligero, v4 zero knowledge, v5n).
 
-## Zero knowledge (v4 only; not in v5)
+## Zero knowledge (v4 only; not in v9)
 
 This section describes `runs/snapshots/v4-src.tar.gz`, built on the v3b Ligero commitment. v5 drops
 it to work on proving time and proof size.

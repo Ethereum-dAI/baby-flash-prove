@@ -4,22 +4,128 @@
 //! and discharged at the end by one batched opening per commitment.
 
 use crate::field::{E, F, batch_inv};
-use crate::mle::{eq_eval, eq_index, eq_table, eval_f};
+use crate::mle::{eq_eval, eq_index, eq_table, eval_f, lt_const_eval, tri_eval};
 use crate::pcs;
-use crate::sumcheck::{Chan, Res, Term, check, sumcheck, term};
+use crate::sumcheck::{Chan, Res, Tab, Term, check, sumcheck_tabs, term};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
 pub const WT: usize = 0; // weights
 pub const W1: usize = 1; // witness
-pub const W2: usize = 2; // LogUp inverses (after the lookup challenges)
+pub const VT: usize = 2; // virtual: determined by committed tensors, never committed (see `Ctx::take`)
 
 #[derive(Clone, Debug)]
 pub struct TDecl {
     pub name: String,
     pub bits: usize,
     pub commit: usize,
+    pub off: usize, // in the padded vector the layer equations read
+    pub shape: Shape,
+    pub pad: F, // the value of every entry that is not stored
+    pub parts: Vec<Part>,
+}
+
+/// Which entries of a tensor are stored (committed and looked up). The rest hold the public
+/// constant `TDecl::pad`, so prover and verifier account for them without a message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Index bits s .. s + t take only their first m values.
+    Trim { s: usize, t: usize, m: usize },
+    /// A causal attention tensor, [h][i][j] with j <= i. Heads 2p and 2p + 1 share one T x T
+    /// square: 2p below and on the diagonal, 2p + 1 above it, mirrored ((i, j) -> (~i, ~j)). The
+    /// diagonal of 2p + 1 is a part of its own. The top t bits of p take their first m values.
+    Fold { tb: usize, t: usize, m: usize },
+}
+pub const FULL: Shape = Shape::Trim { s: 0, t: 0, m: 1 };
+
+/// A stored piece of a tensor, over `bits` index bits whose top t take their first m values. A
+/// trimmed tensor has one part (the trimmed bits moved to the top); a folded one has two, the
+/// squares [p][i][j] and the diagonals [p][i].
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub bits: usize,
+    pub t: usize,
+    pub m: usize,
+    pub blocks: Vec<Block>,
+}
+impl Part {
+    /// Bits below the trimmed ones.
+    pub fn low(&self) -> usize {
+        self.bits - self.t
+    }
+}
+/// An aligned block of the packed vector: the part's entries whose top t bits are c0 .. c0 + 2^e,
+/// with bits = low + e.
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
     pub off: usize,
+    pub bits: usize,
+    pub c0: usize,
+}
+
+/// The trim (t, m) of an index of nb bits with `real` used values: t <= 3, fewest stored entries.
+pub fn trim(nb: usize, real: usize) -> (usize, usize) {
+    (0..=nb.min(3)).map(|t| (t, real.div_ceil(1 << (nb - t)))).min_by_key(|&(t, m)| (m << (3 - t), t)).unwrap()
+}
+
+impl TDecl {
+    /// Padded index of entry y of part k.
+    pub fn dense(&self, k: usize, y: usize) -> usize {
+        match self.shape {
+            Shape::Trim { s, t, .. } => {
+                let n = self.bits - t;
+                let low = y & ((1 << n) - 1);
+                (low & ((1 << s) - 1)) | (y >> n) << s | (low >> s) << (s + t)
+            }
+            Shape::Fold { tb, .. } => {
+                let m = (1usize << tb) - 1;
+                if k == 1 {
+                    let (i, p) = (y & m, y >> tb);
+                    return i | i << tb | 1 << (2 * tb) | p << (2 * tb + 1);
+                }
+                let (j, i, p) = (y & m, (y >> tb) & m, y >> (2 * tb));
+                if j <= i { j | i << tb | p << (2 * tb + 1) } else { (!j & m) | (!i & m) << tb | 1 << (2 * tb) | p << (2 * tb + 1) }
+            }
+        }
+    }
+    /// Point of a part (trimmed bits on top) as a point of the padded tensor.
+    fn dense_point(&self, pt: &[E]) -> Vec<E> {
+        let Shape::Trim { s, t, .. } = self.shape else { panic!("{} is folded", self.name) };
+        let n = self.bits - t;
+        [&pt[..s], &pt[n..], &pt[s..n]].concat()
+    }
+}
+
+/// eq(z, x) at x = the padded index of part k's entry y, extended multilinearly in y: a claim at z
+/// on a folded tensor is a sum over its stored entries with these weights.
+fn fold_eval(tb: usize, k: usize, z: &[E], y: &[E]) -> E {
+    let (zj, zi, zh, zp) = (&z[..tb], &z[tb..2 * tb], z[2 * tb], &z[2 * tb + 1..]);
+    if k == 1 {
+        let d = (0..tb).fold(E::ONE, |a, b| a * (zj[b] * zi[b] * y[b] + (E::ONE - zj[b]) * (E::ONE - zi[b]) * (E::ONE - y[b])));
+        return eq_eval(zp, &y[tb..]) * zh * d;
+    }
+    let not = |v: &[E]| -> Vec<E> { v.iter().map(|x| E::ONE - *x).collect() };
+    let (yj, yi) = (&y[..tb], &y[tb..2 * tb]);
+    let below = tri_eval(zj, yj, zi, yi, true);
+    let above = tri_eval(&not(zi), yi, &not(zj), yj, false);
+    eq_eval(zp, &y[2 * tb..]) * ((E::ONE - zh) * below + zh * above)
+}
+
+/// `fold_eval` on the hypercube: tables of eq over j, i and h.
+struct FoldEq {
+    tb: usize,
+    j: Vec<E>,
+    i: Vec<E>,
+    h: Vec<E>,
+}
+impl FoldEq {
+    fn new(tb: usize, z: &[E], scale: E) -> Self {
+        FoldEq { tb, j: eq_table(&z[..tb]), i: eq_table(&z[tb..2 * tb]), h: eq_table(&z[2 * tb..]).into_iter().map(|x| x * scale).collect() }
+    }
+    fn at(&self, x: usize) -> E {
+        let m = (1 << self.tb) - 1;
+        self.j[x & m] * self.i[(x >> self.tb) & m] * self.h[x >> (2 * self.tb)]
+    }
 }
 
 /// A tensor read in a larger index space: tensor bit b is space bit map[b].
@@ -58,8 +164,21 @@ impl Lin {
 
 pub struct TableDef {
     pub name: String,
-    pub cols: Vec<Vec<F>>, // public columns, 2^16 rows
-    pub mult: usize,       // multiplicity tensor (W1)
+    pub cols: Vec<Vec<F>>, // public columns, 2^bits rows
+    pub bits: usize,
+    pub mult: usize, // multiplicity tensor (W1)
+}
+
+/// Table 0 is the range table: row 2^b + v holds (b, v), for v < 2^b and b <= RB (row 0 repeats
+/// row 1). A lookup of the constant b beside v proves that v is an integer in [0, 2^b), for any
+/// field element v. (Looking up v 2^(16-b) in [0, 2^16) does not: v may then be a fraction mod p.)
+pub const RANGE: usize = 0;
+/// Largest single range lookup; wider values are split into limbs of RB bits.
+pub const RB: usize = 18;
+
+pub fn range_table() -> Vec<Vec<F>> {
+    let row = |i: usize| -> (u64, u64) { let i = i.max(1); let b = i.ilog2() as u64; (b, i as u64 - (1 << b)) };
+    vec![(0..2usize << RB).map(|i| F(row(i).0)).collect(), (0..2usize << RB).map(|i| F(row(i).1)).collect()]
 }
 
 pub struct Lookup {
@@ -67,7 +186,6 @@ pub struct Lookup {
     pub table: usize,
     pub cols: Vec<Lin>,
     pub bits: usize,
-    pub h: (usize, usize), // W2 tensors: real and w parts of 1 / (alpha - f)
 }
 
 pub enum LimbSrc {
@@ -91,15 +209,18 @@ pub struct Spec {
     pub nbits: [usize; 3],
 }
 
-pub const TB: usize = 16; // table index bits
+pub const TB: usize = 16; // index bits of the softmax and GELU tables
 
 impl Spec {
     pub fn new() -> Spec {
         Spec { tensors: vec![], idx: HashMap::new(), tables: vec![], lookups: vec![], limbs: vec![], nbits: [0; 3] }
     }
     pub fn t(&mut self, name: &str, bits: usize, commit: usize) -> usize {
+        self.ts(name, bits, commit, FULL, 0)
+    }
+    pub fn ts(&mut self, name: &str, bits: usize, commit: usize, shape: Shape, pad: i64) -> usize {
         assert!(!self.idx.contains_key(name), "duplicate tensor {name}");
-        self.tensors.push(TDecl { name: name.into(), bits, commit, off: 0 });
+        self.tensors.push(TDecl { name: name.into(), bits, commit, off: 0, shape, pad: F::from_i64(pad), parts: vec![] });
         self.idx.insert(name.into(), self.tensors.len() - 1);
         self.tensors.len() - 1
     }
@@ -116,46 +237,58 @@ impl Spec {
         View { t, map: map.to_vec() }
     }
     pub fn table(&mut self, name: &str, cols: Vec<Vec<F>>) -> usize {
-        let mult = self.t(&format!("mult.{name}"), TB, W1);
-        self.tables.push(TableDef { name: name.into(), cols, mult });
+        let bits = cols[0].len().ilog2() as usize;
+        let mult = self.t(&format!("mult.{name}"), bits, W1);
+        self.tables.push(TableDef { name: name.into(), cols, bits, mult });
         self.tables.len() - 1
     }
     pub fn lookup(&mut self, name: &str, table: usize, cols: Vec<Lin>, bits: usize) {
-        self.lookups.push(Lookup { name: name.into(), table, cols, bits, h: (0, 0) });
+        self.lookups.push(Lookup { name: name.into(), table, cols, bits });
+    }
+    /// The shape of a lookup column's tensors (they must agree) and the column's padding value.
+    pub fn lin_shape(&self, l: &Lin) -> (Shape, F) {
+        let sh = l.terms.first().map_or(FULL, |t| self.tensors[t.1.t].shape);
+        assert!(l.terms.iter().all(|(_, v)| self.tensors[v.t].shape == sh && v.map.iter().enumerate().all(|(b, &s)| b == s)), "lookup over mixed shapes");
+        (sh, l.terms.iter().fold(l.c, |a, (k, v)| a + *k * self.tensors[v.t].pad))
+    }
+    /// The parts a lookup runs over: those of its tensors.
+    pub fn lookup_parts(&self, lk: &Lookup) -> &[Part] {
+        &self.tensors[lk.cols.iter().find_map(|l| l.terms.first()).expect("a lookup reads a tensor").1.t].parts
     }
     /// value in [0, 2^bits) over a space of `space` bits.
     pub fn range(&mut self, name: &str, lin: Lin, bits: usize, space: usize) {
-        if bits <= 16 {
-            let l = lin.scale(F::pow2((16 - bits) as u32));
-            self.lookup(&format!("range.{name}"), 0, vec![l], space);
+        if bits <= RB {
+            self.lookup(&format!("range.{name}"), RANGE, vec![Lin::default().cst(bits as i64), lin], space);
         } else {
-            self.limbs(name, LimbSrc::Lin(lin), bits, space);
+            let (shape, pad) = self.lin_shape(&lin);
+            self.limbs(name, LimbSrc::Lin(lin), bits, space, shape, pad);
         }
     }
-    pub fn limbs(&mut self, name: &str, src: LimbSrc, bits: usize, space: usize) -> Vec<usize> {
-        let m = bits.div_ceil(16);
+    /// Split into RB-bit limbs. With a linear source the lowest limb is virtual: it is the source
+    /// minus the other limbs, so only the upper limbs are committed.
+    pub fn limbs(&mut self, name: &str, src: LimbSrc, bits: usize, space: usize, shape: Shape, pad: F) -> Vec<usize> {
+        let m = bits.div_ceil(RB);
+        // `check_limbs` takes one claim on the source, and a folded tensor has one per part
+        let folded = matches!((&src, shape), (LimbSrc::Lin(_), Shape::Fold { .. }));
+        assert!(!folded || m == 1, "{name}: a {bits}-bit range on a folded tensor; at most {RB} bits are supported (a softmax shift ks above {RB} needs a recalibration)");
+        let pad = if shape == FULL { 0 } else { pad.to_i64() };
+        assert!(pad >= 0 && pad < 1 << bits, "padding of {name}");
         let mut ids = vec![];
         for j in 0..m {
             let n = format!("{name}.lb{j}");
-            ids.push(self.t(&n, space, W1));
-            let b = if j + 1 < m { 16 } else { bits - 16 * (m - 1) };
+            let virt = j == 0 && matches!(src, LimbSrc::Lin(_));
+            let p = if j + 1 < m { (pad >> (RB * j)) & ((1 << RB) - 1) } else { pad >> (RB * j) };
+            ids.push(self.ts(&n, space, if virt { VT } else { W1 }, shape, p));
+            let b = if j + 1 < m { RB } else { bits - RB * (m - 1) };
             let v = self.v(&n);
-            self.lookup(&format!("range.{n}"), 0, vec![Lin::of(v).scale(F::pow2((16 - b) as u32))], space);
+            self.range(&n, Lin::of(v), b, space);
         }
         self.limbs.push(Limbs { name: name.into(), src, space, limbs: ids.clone() });
         ids
     }
-    /// Declare the W2 tensors and lay out the three commitments.
+    /// Lay out the padded vectors, then the packed ones (the two commitments, and the virtual
+    /// tensors as the lookups read them): blocks in order of size, so each is aligned.
     pub fn finish(&mut self) {
-        for i in 0..self.lookups.len() {
-            if crate::mech::get().logup_gkr {
-                break;
-            }
-            let (n, b) = (self.lookups[i].name.clone(), self.lookups[i].bits);
-            let a = self.t(&format!("h.{n}.re"), b, W2);
-            let c = self.t(&format!("h.{n}.im"), b, W2);
-            self.lookups[i].h = (a, c);
-        }
         for cm in 0..3 {
             let mut ids: Vec<usize> = (0..self.tensors.len()).filter(|&i| self.tensors[i].commit == cm).collect();
             ids.sort_by_key(|&i| std::cmp::Reverse(self.tensors[i].bits));
@@ -164,11 +297,43 @@ impl Spec {
                 self.tensors[i].off = off;
                 off += 1 << self.tensors[i].bits;
             }
+        }
+        for d in &mut self.tensors {
+            let sizes = match d.shape {
+                Shape::Trim { s, t, m } => { assert!(s + t <= d.bits); vec![(d.bits, t, m)] }
+                Shape::Fold { tb, t, m } => { assert!(d.pad == F::ZERO && t < d.bits - 2 * tb); vec![(d.bits - 1, t, m), (d.bits - 1 - tb, t, m)] }
+            };
+            d.parts = sizes.into_iter().map(|(bits, t, m)| {
+                assert!(m >= 1 && m <= 1 << t);
+                let mut c0 = 0;
+                let blocks = (0..=t).rev().filter(|e| (m >> e) & 1 == 1).map(|e| { let b = Block { off: 0, bits: bits - t + e, c0 }; c0 += 1 << e; b }).collect();
+                Part { bits, t, m, blocks }
+            }).collect();
+        }
+        for cm in 0..3 {
+            let mut v: Vec<&mut Block> = self.tensors.iter_mut().filter(|d| d.commit == cm).flat_map(|d| d.parts.iter_mut().flat_map(|p| p.blocks.iter_mut())).collect();
+            v.sort_by_key(|b| std::cmp::Reverse(b.bits));
+            let mut off = 0usize;
+            for b in v {
+                b.off = off;
+                off += 1 << b.bits;
+            }
             self.nbits[cm] = off.next_power_of_two().trailing_zeros() as usize;
         }
+        // nothing is packed in the weights: their root does not depend on any of this
+        assert!(self.tensors.iter().filter(|d| d.commit == WT).all(|d| d.shape == FULL && d.parts[0].blocks[0].off == d.off));
     }
+    /// Length of the padded vector.
     pub fn size(&self, cm: usize) -> usize {
-        1 << self.nbits[cm]
+        if cm == WT { 1 << self.nbits[cm] } else { self.tensors.iter().filter(|d| d.commit == cm).map(|d| 1usize << d.bits).sum() }
+    }
+    /// Length of the packed vector.
+    pub fn packed_size(&self, cm: usize) -> usize {
+        if cm == VT { self.used(cm) } else { 1 << self.nbits[cm] }
+    }
+    /// Entries stored (before the packed vector is padded to a power of two).
+    pub fn used(&self, cm: usize) -> usize {
+        self.tensors.iter().filter(|d| d.commit == cm).flat_map(|d| &d.parts).flat_map(|p| &p.blocks).map(|b| 1usize << b.bits).sum()
     }
 }
 
@@ -180,12 +345,79 @@ impl Default for Spec {
 
 /// The prover's committed vectors.
 pub struct Data {
+    /// the padded vectors, which the layer equations read
     pub cv: [Vec<F>; 3],
+    /// the packed witness and virtual tensors, which are committed and looked up (the weights'
+    /// packed vector is the padded one)
+    pub pk: [Vec<F>; 3],
     pub cm: [Option<pcs::Committed>; 3],
+    /// on the GPU: the padded virtual tensors and witness, and the packed virtual tensors (the
+    /// packed witness is in its `Committed`)
+    #[cfg(feature = "cuda")]
+    pub vt: Option<crate::gpu::Buf<F>>,
+    #[cfg(feature = "cuda")]
+    pub w1: Option<crate::gpu::Buf<F>>,
+    #[cfg(feature = "cuda")]
+    pub vtp: Option<crate::gpu::Buf<F>>,
 }
 
+#[cfg(feature = "cuda")]
+impl Data {
+    /// Every tensor is on the GPU.
+    pub fn on_gpu(&self) -> bool {
+        self.vt.is_some()
+    }
+    pub fn dev(&self, d: &TDecl) -> *const F {
+        let b = match d.commit {
+            WT => &self.cm[WT].as_ref().unwrap().dev.as_ref().unwrap().data,
+            W1 => self.w1.as_ref().unwrap(),
+            _ => self.vt.as_ref().unwrap(),
+        };
+        assert!(d.off + (1 << d.bits) <= b.n);
+        b.at(d.off)
+    }
+    /// n values of a packed vector.
+    pub fn dev_packed(&self, cm: usize, off: usize, n: usize) -> *const F {
+        let b = if cm == VT { self.vtp.as_ref().unwrap() } else { &self.cm[cm].as_ref().unwrap().dev.as_ref().unwrap().data };
+        assert!(off + n <= b.n);
+        b.at(off)
+    }
+    /// The terms of k (l - constant) over one block of a lookup.
+    fn dev_block(&self, spec: &Spec, l: &Lin, p: &Place, k: E) -> Vec<crate::gpu::Src> {
+        let id: Vec<usize> = (0..p.bits).collect();
+        l.terms.iter().map(|(c, v)| {
+            let d = &spec.tensors[v.t];
+            device_src(&id, self.dev_packed(d.commit, d.parts[p.part].blocks[p.block].off, 1 << p.bits), k.mul_f(*c))
+        }).collect()
+    }
+    pub fn dev_view(&self, spec: &Spec, v: &View, k: E) -> crate::gpu::Src {
+        device_src(&v.map, self.dev(&spec.tensors[v.t]), k)
+    }
+}
+
+/// k p[index bits taken as in a `View` map], for a kernel.
+#[cfg(feature = "cuda")]
+pub fn device_src(map: &[usize], p: *const F, k: E) -> crate::gpu::Src {
+    use crate::gpu::{E16, Run, Src};
+    let g = Gather::new(map);
+    let mut r = [Run::default(); 6];
+    assert!(g.0.len() <= 6);
+    for (o, &(s, d, m)) in r.iter_mut().zip(&g.0) {
+        *o = Run { s: s as u32, d: d as u32, m: m as u64 };
+    }
+    Src { p, nr: g.0.len() as i32, pad: 0, r, k: E16(k) }
+}
+
+impl Data {
+    pub fn packed(&self, cm: usize) -> &[F] {
+        if cm == WT { &self.cv[WT] } else { &self.pk[cm] }
+    }
+}
+
+/// A tensor's value at a point, or (for a folded tensor) the value of one of its parts.
 pub struct Claim {
     pub t: usize,
+    pub part: Option<usize>,
     pub pt: Vec<E>,
     pub v: E,
 }
@@ -210,6 +442,10 @@ pub fn gather_index(x: usize, map: &[usize]) -> usize {
         idx |= ((x >> s) & 1) << b;
     }
     idx
+}
+
+fn dot(row: &[F], e: &[E]) -> E {
+    row.iter().zip(e).fold(E::ZERO, |a, (x, ec)| if x.0 != 0 { a + ec.mul_f(*x) } else { a })
 }
 
 /// gather_index as runs of consecutive bits: (source shift, destination shift, mask).
@@ -258,10 +494,143 @@ impl<'a> Ctx<'a> {
     }
     pub fn claim(&mut self, t: usize, pt: &[E]) -> Res<E> {
         assert_eq!(pt.len(), self.spec.tensors[t].bits, "claim point of {}", self.spec.tensors[t].name);
-        let v = if self.prover() { Some(eval_f(self.tensor(t), pt)) } else { None };
+        // the same tensor at the same point: one value, one message, one claim
+        if let Some(c) = self.claims.iter().rev().find(|c| c.t == t && c.part.is_none() && c.pt == pt) {
+            return Ok(c.v);
+        }
+        let v = if self.prover() { Some(self.eval(t, pt)) } else { None };
         let v = self.ch.msg(|| v.unwrap())?;
-        self.claims.push(Claim { t, pt: pt.to_vec(), v });
+        self.claims.push(Claim { t, part: None, pt: pt.to_vec(), v });
         Ok(v)
+    }
+    /// The tensors live on the GPU.
+    pub fn on_gpu(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.data.is_some_and(|d| d.on_gpu());
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+    fn eval(&self, t: usize, pt: &[E]) -> E {
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() {
+            return crate::gpu::eval(self.data.unwrap().dev(&self.spec.tensors[t]), pt);
+        }
+        eval_f(self.tensor(t), pt)
+    }
+    /// out[y] = sum_i e[i] t[y with the bits of i inserted at `sb`]: tensor index bit b is y bit
+    /// map[b] below and above the inserted bits.
+    pub fn contract(&self, t: usize, sb: usize, e: &[E]) -> Vec<E> {
+        let bits = self.spec.tensors[t].bits;
+        let nb = bits - e.len().trailing_zeros() as usize;
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() {
+            // the kept bits: y's low sb bits, then the rest above the summed ones
+            let p = self.data.unwrap().dev(&self.spec.tensors[t]);
+            let hi = bits - nb + sb;
+            let mut s = device_src(&(0..sb).collect::<Vec<_>>(), p, E::ONE);
+            if nb > sb {
+                s.r[s.nr as usize] = crate::gpu::Run { s: sb as u32, d: hi as u32, m: (1 << (nb - sb)) - 1 };
+                s.nr += 1;
+            }
+            return crate::gpu::contract(s, nb, sb, e);
+        }
+        let d = self.tensor(t);
+        if sb == 0 {
+            // rows of |e| values
+            return d.par_chunks(e.len()).map(|row| dot(row, e)).collect();
+        }
+        if nb == sb {
+            // summed over the high bits
+            let w = 1usize << sb;
+            return (0..w).into_par_iter().map(|c| e.iter().enumerate().fold(E::ZERO, |a, (r, er)| { let x = d[c + w * r]; if x.0 != 0 { a + er.mul_f(x) } else { a } })).collect();
+        }
+        let lo = 1usize << sb;
+        (0..1usize << nb)
+            .into_par_iter()
+            .map(|y| {
+                let base = (y & (lo - 1)) + ((y >> sb) << sb) * e.len();
+                e.iter().enumerate().fold(E::ZERO, |a, (i, x)| { let v = d[base + i * lo]; if v.0 != 0 { a + x.mul_f(v) } else { a } })
+            })
+            .collect()
+    }
+    /// A view as a sumcheck table.
+    pub fn view_tab(&self, v: &View, n: usize) -> Tab {
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() {
+            let b = crate::gpu::Buf::new(1 << n);
+            crate::gpu::lin(&b, 0, 1 << n, E::ZERO, &[self.data.unwrap().dev_view(self.spec, v, E::ONE)]);
+            return if n > 10 { Tab::D(b) } else { Tab::H(b.get(0, 1 << n)) };
+        }
+        Tab::H(self.mat_view(v, n))
+    }
+    /// x -> tbl[(x >> sh) mod |tbl|] over n bits.
+    pub fn small_tab(&self, n: usize, tbl: &[E], sh: usize) -> Tab {
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() && n > 10 {
+            return Tab::D(crate::gpu::tab(n, tbl, sh));
+        }
+        Tab::H((0..1usize << n).into_par_iter().map(|x| tbl[(x >> sh) & (tbl.len() - 1)]).collect())
+    }
+    pub fn eq_tab(&self, p: &[E]) -> Tab {
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() && p.len() > 10 {
+            let b = crate::gpu::Buf::new(1 << p.len());
+            crate::gpu::zero(&b);
+            crate::gpu::claims(&b, 0, p.len(), &[(E::ONE, p)]);
+            return Tab::D(b);
+        }
+        Tab::H(eq_table(p))
+    }
+    /// Take the one claim made on a virtual tensor: the caller proves it from the equation that
+    /// defines the tensor. Claims left on virtual tensors are refused in `no_virtual_claims`.
+    pub fn take(&mut self, name: &str) -> Res<(Vec<E>, E)> {
+        let t = self.spec.id(name);
+        assert_eq!(self.spec.tensors[t].commit, VT, "{name} is committed");
+        let i = self.claims.iter().position(|c| c.t == t).ok_or(format!("no claim on virtual tensor {name}"))?;
+        let c = self.claims.remove(i);
+        Ok((c.pt, c.v))
+    }
+    /// `take` for a folded tensor: the claims on its squares and on its diagonals.
+    pub fn take_fold(&mut self, name: &str) -> Res<[(Vec<E>, E); 2]> {
+        let t = self.spec.id(name);
+        assert_eq!(self.spec.tensors[t].commit, VT, "{name} is committed");
+        let mut one = |k: usize| -> Res<(Vec<E>, E)> {
+            let i = self.claims.iter().position(|c| c.t == t && c.part == Some(k)).ok_or(format!("no claim on part {k} of virtual tensor {name}"))?;
+            let c = self.claims.remove(i);
+            Ok((c.pt, c.v))
+        };
+        Ok([one(0)?, one(1)?])
+    }
+    /// The weights of `claim 0 + c claim 1` on a folded tensor's parts, as a table over its padded
+    /// index: zero where nothing is stored.
+    pub fn fold_tab(&self, n: usize, tb: usize, sq: &[E], di: &[E], c: E) -> Tab {
+        #[cfg(feature = "cuda")]
+        if self.on_gpu() {
+            return Tab::D(crate::gpu::fold_tab(n, tb, sq, di, c));
+        }
+        let (t, m) = (1usize << tb, (1usize << tb) - 1);
+        let (ej, ei, ep) = (eq_table(&sq[..tb]), eq_table(&sq[tb..2 * tb]), eq_table(&sq[2 * tb..]));
+        let (di, dp) = (eq_table(&di[..tb]), eq_table(&di[tb..]));
+        Tab::H((0..1usize << n).into_par_iter().map(|x| {
+            let (j, i, h) = (x % t, (x >> tb) % t, x >> (2 * tb));
+            match (h & 1, j.cmp(&i)) {
+                (0, std::cmp::Ordering::Greater) | (1, std::cmp::Ordering::Greater) => E::ZERO,
+                (0, _) => ej[j] * ei[i] * ep[h >> 1],
+                (_, std::cmp::Ordering::Less) => ej[!j & m] * ei[!i & m] * ep[h >> 1],
+                _ => di[i] * dp[h >> 1] * c,
+            }
+        }).collect())
+    }
+    /// `fold_tab`'s value at a point.
+    pub fn fold_tab_eval(tb: usize, sq: &[E], di: &[E], c: E, x: &[E]) -> E {
+        fold_eval(tb, 0, x, sq) + c * fold_eval(tb, 1, x, di)
+    }
+    /// A plain error, not a `check`: LENIENT never relaxes it.
+    pub fn no_virtual_claims(&self) -> Res<()> {
+        match self.claims.iter().find(|c| self.spec.tensors[c.t].commit == VT) {
+            Some(c) => Err(format!("unproved claim on virtual tensor {}", self.spec.tensors[c.t].name)),
+            None => Ok(()),
+        }
     }
     pub fn claim_n(&mut self, name: &str, pt: &[E]) -> Res<E> {
         let t = self.spec.id(name);
@@ -297,53 +666,88 @@ impl<'a> Ctx<'a> {
         out
     }
     /// Sumcheck of sum_x terms(tables)(x) = claim; tables built only on the prover.
-    pub fn sc(&mut self, n: usize, deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Vec<E>>, terms: &[Term]) -> Res<(Vec<E>, E)> {
+    pub fn sc(&mut self, n: usize, deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Tab>, terms: &[Term]) -> Res<(Vec<E>, E)> {
         let tabs = if self.prover() { Some(tables(self)) } else { None };
-        sumcheck(&mut self.ch, n, deg, claim, tabs, terms)
+        sumcheck_tabs(&mut self.ch, n, deg, claim, tabs, terms).map(|(p, c, _)| (p, c))
+    }
+    /// `sc`, also returning each table's value at the point (prover only).
+    pub fn sc_keep(&mut self, n: usize, deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Tab>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+        let tabs = if self.prover() { Some(tables(self)) } else { None };
+        sumcheck_tabs(&mut self.ch, n, deg, claim, tabs, terms)
     }
     /// A sumcheck whose every term has table 0 = eq(z, .) as a factor (exactly once). `tables`
     /// builds the other tables; term op k > 0 is table k - 1. The prover splits eq off (Gruen).
-    pub fn sc_eq(&mut self, z: &[E], deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Vec<E>>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
-        let n = z.len();
-        let gruen = std::env::var("BFP_GRUEN").map(|v| v != "0").unwrap_or(true);
-        let ok = terms.iter().all(|t| t.ops.iter().filter(|&&o| o == 0).count() == 1);
-        if self.prover() && gruen && ok {
+    pub fn sc_eq(&mut self, z: &[E], deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Tab>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
+        if self.prover() {
+            assert!(terms.iter().all(|t| t.ops.iter().filter(|&&o| o == 0).count() == 1));
             let tabs = tables(self);
             let inner: Vec<Term> = terms.iter().map(|t| Term { c: t.c, ops: t.ops.iter().filter(|&&o| o != 0).map(|o| o - 1).collect() }).collect();
             return crate::sumcheck::sumcheck_eq_prove(&mut self.ch, z, deg, claim, tabs, &inner);
         }
-        let tabs = if self.prover() {
-            let mut t = vec![eq_table(z)];
-            t.extend(tables(self));
-            Some(t)
-        } else {
-            None
-        };
-        crate::sumcheck::sumcheck_keep(&mut self.ch, n, deg, claim, tabs, terms)
-    }
-    /// As `sc`, also returning each table's value at the final point (prover; empty otherwise).
-    pub fn sc_keep(&mut self, n: usize, deg: usize, claim: E, tables: impl FnOnce(&Self) -> Vec<Vec<E>>, terms: &[Term]) -> Res<(Vec<E>, E, Vec<E>)> {
-        let tabs = if self.prover() { Some(tables(self)) } else { None };
-        crate::sumcheck::sumcheck_keep(&mut self.ch, n, deg, claim, tabs, terms)
+        sumcheck_tabs(&mut self.ch, z.len(), deg, claim, None, terms)
     }
 }
 
 // ------------------------------------------------------------------ prover data building
 
-/// Fill W1 from the forward pass, limbs and multiplicities.
+/// Copy tensor i's stored entries from the padded vector to the packed one. Honest witnesses hold
+/// the padding value everywhere else.
+pub fn pack_tensor(spec: &Spec, data: &mut Data, i: usize) -> Result<(), String> {
+    let d = &spec.tensors[i];
+    let src = &data.cv[d.commit][d.off..d.off + (1 << d.bits)];
+    if let Shape::Trim { s, t, m } = d.shape {
+        let bad = src.par_iter().enumerate().any(|(x, v)| (x >> s) & ((1 << t) - 1) >= m && *v != d.pad);
+        if bad && !crate::sumcheck::lenient() {
+            return Err(format!("{}: an unused entry does not hold the padding value", d.name));
+        }
+    }
+    for (k, p) in d.parts.iter().enumerate() {
+        for b in &p.blocks {
+            data.pk[d.commit][b.off..b.off + (1 << b.bits)].par_iter_mut().enumerate().for_each(|(y, o)| *o = src[d.dense(k, y + (b.c0 << p.low()))]);
+        }
+    }
+    Ok(())
+}
+
+pub fn pack(spec: &Spec, data: &mut Data) -> Result<(), String> {
+    data.pk = [vec![], crate::field::par_filled(spec.packed_size(W1), F::ZERO), crate::field::par_filled(spec.packed_size(VT), F::ZERO)];
+    (0..spec.tensors.len()).filter(|&i| spec.tensors[i].commit != WT).try_for_each(|i| pack_tensor(spec, data, i))
+}
+
+/// A lookup column over one block of the lookup's entries.
+fn lin_block(spec: &Spec, data: &Data, l: &Lin, p: &Place) -> Vec<F> {
+    let mut out = vec![l.c; 1 << p.bits];
+    for (k, v) in &l.terms {
+        let d = &spec.tensors[v.t];
+        let off = d.parts[p.part].blocks[p.block].off;
+        out.par_iter_mut().zip(data.packed(d.commit)[off..off + (1 << p.bits)].par_iter()).for_each(|(o, x)| *o += *k * *x);
+    }
+    out
+}
+
+/// Fill W1 and the virtual tensors from the forward pass and its limbs (not the multiplicities).
 pub fn build_w1(spec: &Spec, fwd: &HashMap<String, Vec<i64>>, wt: Vec<F>) -> Result<Data, String> {
     let mut cv1 = crate::field::par_filled(spec.size(W1), F::ZERO);
+    let mut cvv = crate::field::par_filled(spec.size(VT), F::ZERO);
     let limb_ids: std::collections::HashSet<usize> = spec.limbs.iter().flat_map(|l| l.limbs.clone()).collect();
     let mult_ids: std::collections::HashSet<usize> = spec.tables.iter().map(|t| t.mult).collect();
     for (i, d) in spec.tensors.iter().enumerate() {
-        if d.commit != W1 || limb_ids.contains(&i) || mult_ids.contains(&i) {
+        if d.commit == WT || limb_ids.contains(&i) || mult_ids.contains(&i) {
             continue;
         }
         let src = fwd.get(&d.name).ok_or(format!("witness has no tensor {}", d.name))?;
         assert_eq!(src.len(), 1 << d.bits, "size of {}", d.name);
-        cv1[d.off..d.off + src.len()].par_iter_mut().zip(src.par_iter()).for_each(|(o, &x)| *o = F::from_i64(x));
+        let cv = if d.commit == W1 { &mut cv1 } else { &mut cvv };
+        cv[d.off..d.off + src.len()].par_iter_mut().zip(src.par_iter()).for_each(|(o, &x)| *o = F::from_i64(x));
     }
-    let mut data = Data { cv: [wt, cv1, vec![]], cm: [None, None, None] };
+    let mut data = Data { cv: [wt, cv1, cvv], pk: [vec![], vec![], vec![]], cm: [None, None, None],
+        #[cfg(feature = "cuda")]
+        vt: None,
+        #[cfg(feature = "cuda")]
+        w1: None,
+        #[cfg(feature = "cuda")]
+        vtp: None,
+    };
     for lb in &spec.limbs {
         let vals: Vec<i64> = match &lb.src {
             LimbSrc::Aux(n) => fwd[n].clone(),
@@ -355,33 +759,52 @@ pub fn build_w1(spec: &Spec, fwd: &HashMap<String, Vec<i64>>, wt: Vec<F>) -> Res
         let m = lb.limbs.len();
         for (j, &t) in lb.limbs.iter().enumerate() {
             let d = &spec.tensors[t];
-            let dst = &mut data.cv[W1][d.off..d.off + (1 << d.bits)];
+            let dst = &mut data.cv[d.commit][d.off..d.off + (1 << d.bits)];
             dst.par_iter_mut().zip(vals.par_iter()).for_each(|(o, &v)| {
-                let x = if j + 1 < m { (v >> (16 * j)) & 0xffff } else { v >> (16 * j) };
+                let x = if j + 1 < m { (v >> (RB * j)) & ((1 << RB) - 1) } else { v >> (RB * j) };
                 *o = F::from_i64(x);
             });
         }
     }
-    // multiplicities
-    let mut counts: Vec<Vec<u64>> = spec.tables.iter().map(|_| vec![0u64; 1 << TB]).collect();
-    for lk in &spec.lookups {
-        let tmp = Ctx::new(spec, Chan::new(true, vec![]), Some(&data));
-        let cols: Vec<Vec<F>> = lk.cols.iter().map(|l| tmp.mat_lin(l, lk.bits)).collect();
+    Ok(data)
+}
+
+/// Fill in the multiplicities: how often the lookups hit each table row, counted per chunk.
+pub fn count_multiplicities(spec: &Spec, data: &mut Data) -> Result<(), String> {
+    let lenient = crate::sumcheck::lenient();
+    let mut counts: Vec<Vec<u64>> = spec.tables.iter().map(|t| vec![0u64; 1 << t.bits]).collect();
+    for pl in &merged_layout(spec).0 {
+        let lk = &spec.lookups[pl.lookup];
         let tab = &spec.tables[lk.table];
-        for i in 0..1usize << lk.bits {
-            let key = cols[0][i].0;
-            if key >= 1 << TB {
-                if crate::sumcheck::lenient() {
-                    continue;
-                }
-                return Err(format!("lookup {}: entry {i} key {} out of table", lk.name, cols[0][i].to_i64()));
+        let cols: Vec<Vec<F>> = lk.cols.iter().map(|l| if l.terms.is_empty() { vec![] } else { lin_block(spec, data, l, pl) }).collect();
+        let at = |c: usize, i: usize| if cols[c].is_empty() { lk.cols[c].c } else { cols[c][i] };
+        // the row that must hold entry i
+        let key = |i: usize| -> u64 {
+            if lk.table != RANGE {
+                return at(0, i).0;
             }
-            for c in 1..cols.len() {
-                if cols[c][i] != tab.cols[c][key as usize] && !crate::sumcheck::lenient() {
+            let (b, v) = (lk.cols[0].c.0, at(1, i).0);
+            if v < 1 << b { (1 << b) + v } else { u64::MAX }
+        };
+        let n = 1usize << pl.bits;
+        let step = (n / rayon::current_num_threads().max(1)).max(1 << 16);
+        let part = |r: std::ops::Range<usize>| -> Result<Vec<u32>, String> {
+            let mut c = vec![0u32; 1 << tab.bits];
+            for i in r {
+                let k = key(i);
+                let hit = k < 1 << tab.bits && (0..cols.len()).all(|j| tab.cols[j][k as usize] == at(j, i));
+                if !hit && !lenient {
                     return Err(format!("lookup {}: entry {i} not in table {}", lk.name, tab.name));
                 }
+                if k < 1 << tab.bits {
+                    c[k as usize] += 1;
+                }
             }
-            counts[lk.table][key as usize] += 1;
+            Ok(c)
+        };
+        let parts: Vec<Vec<u32>> = (0..n.div_ceil(step)).into_par_iter().map(|p| part(p * step..((p + 1) * step).min(n))).collect::<Result<_, _>>()?;
+        for p in parts {
+            counts[lk.table].iter_mut().zip(&p).for_each(|(a, &b)| *a += b as u64);
         }
     }
     for (ti, tab) in spec.tables.iter().enumerate() {
@@ -390,128 +813,93 @@ pub fn build_w1(spec: &Spec, fwd: &HashMap<String, Vec<i64>>, wt: Vec<F>) -> Res
             data.cv[W1][d.off + j] = F::new(c);
         }
     }
-    Ok(data)
-}
-
-/// f = sum_c beta^c col_c for one lookup (prover).
-fn lookup_f(ctx: &Ctx, lk: &Lookup) -> Vec<E> {
-    let mut f = vec![E::ZERO; 1 << lk.bits];
-    let mut bp = E::ONE;
-    for l in &lk.cols {
-        let col = ctx.mat_lin(l, lk.bits);
-        f.par_iter_mut().zip(col.par_iter()).for_each(|(a, &x)| *a += bp.mul_f(x));
-        bp *= ctx.beta;
-    }
-    f
-}
-
-pub fn build_w2(spec: &Spec, data: &Data, alpha: E, beta: E) -> Vec<F> {
-    let mut cv2 = vec![F::ZERO; spec.size(W2)];
-    let mut ctx = Ctx::new(spec, Chan::new(true, vec![]), Some(data));
-    ctx.alpha = alpha;
-    ctx.beta = beta;
-    for lk in &spec.lookups {
-        let mut h: Vec<E> = lookup_f(&ctx, lk).into_par_iter().map(|f| alpha - f).collect();
-        batch_inv(&mut h);
-        let (a, b) = (&spec.tensors[lk.h.0], &spec.tensors[lk.h.1]);
-        for (i, x) in h.iter().enumerate() {
-            cv2[a.off + i] = x.0;
-            cv2[b.off + i] = x.1;
-        }
-    }
-    cv2
+    spec.tables.iter().try_for_each(|t| pack_tensor(spec, data, t.mult))
 }
 
 // ------------------------------------------------------------------ generic checks
 
-/// Limb decompositions with a linear source: source = sum_j 2^(16 j) limb_j at a random point.
+/// Limb decompositions with a linear source: the virtual lowest limb is source - sum_{j>0}
+/// 2^(RB j) limb_j. Its one claim comes from its range lookup.
 pub fn check_limbs(ctx: &mut Ctx) -> Res<()> {
-    for lb in &ctx.spec.limbs {
+    let spec = ctx.spec;
+    for lb in &spec.limbs {
         let LimbSrc::Lin(l) = &lb.src else { continue };
-        let z = ctx.rand(lb.space);
-        let s = ctx.claim_lin(l, &z)?;
-        let mut acc = E::ZERO;
-        for (j, &t) in lb.limbs.iter().enumerate() {
-            acc += ctx.claim(t, &z)?.mul_f(F::pow2(16 * j as u32));
+        let (z, mut acc) = ctx.take(&spec.tensors[lb.limbs[0]].name)?;
+        for (j, &t) in lb.limbs.iter().enumerate().skip(1) {
+            acc += ctx.claim(t, &z)?.mul_f(F::pow2((RB * j) as u32));
         }
+        let s = ctx.claim_lin(l, &z)?;
         check(s == acc, &format!("limbs of {}", lb.name))?;
     }
     Ok(())
 }
 
-fn h_value(re: E, im: E) -> E {
-    re + im * E(F::ZERO, F::ONE)
-}
-
-/// LogUp: per lookup, h (alpha - f) = 1 on every entry and sum h = S; per table,
-/// sum_j m_j / (alpha - t_j) = sum of its lookups' S.
+/// LogUp over every lookup at once: the lookups' total equals the tables' total.
 pub fn check_lookups(ctx: &mut Ctx) -> Res<()> {
-    let spec = ctx.spec;
-    let mut tsum = vec![E::ZERO; spec.tables.len()];
-    if std::env::var("BFP_MERGE").map(|v| v != "0").unwrap_or(true) && crate::mech::get().logup_gkr {
-        ctx.ch.grind(crate::soundness::LOOKUP_GRIND)?;
-        let gamma = ctx.ch.challenge();
-        let total = logup_merged(ctx, gamma)?;
-        ctx.mark("logup: witness side");
-        return table_side_tagged(ctx, gamma, total);
-    }
-    if crate::mech::get().logup_gkr {
-        for lk in &spec.lookups {
-            tsum[lk.table] += logup_gkr(ctx, lk)?;
-        }
-    } else {
-        witness_inv(ctx, &mut tsum)?;
-    }
+    ctx.ch.grind(crate::soundness::LOOKUP_GRIND)?;
+    let gamma = ctx.ch.challenge();
+    let total = logup_merged(ctx, gamma)?;
     ctx.mark("logup: witness side");
-    table_side(ctx, &tsum)
+    table_side_tagged(ctx, gamma, total)
 }
 
-/// v2: sum_x 1 / (alpha - f(x)) by a GKR over the binary tree of fractions (p, q):
-/// p_k[x] = p[2x] q[2x+1] + p[2x+1] q[2x], q_k[x] = q[2x] q[2x+1]; leaves p = 1, q = alpha - f.
-/// Returns p_0 / q_0. No commitment: the leaves are a combination of committed columns.
-fn logup_gkr(ctx: &mut Ctx, lk: &Lookup) -> Res<E> {
-    let n = lk.bits;
-    // prover: all layers, leaves first
-    let layers: Vec<(Vec<E>, Vec<E>)> = if ctx.prover() {
-        let q: Vec<E> = lookup_f(ctx, lk).into_par_iter().map(|f| ctx.alpha - f).collect();
-        let mut ls = vec![(vec![E::ONE; 1 << n], q)];
-        for _ in 0..n {
-            let (p, q) = ls.last().unwrap();
-            let (np, nq): (Vec<E>, Vec<E>) =
-                p.par_chunks(2).zip(q.par_chunks(2)).map(|(a, b)| (a[0] * b[1] + a[1] * b[0], b[0] * b[1])).unzip();
-            ls.push((np, nq));
+/// `logup_merged`'s prover on the GPU: the same messages. Returns (root p, root q, r, leaf value).
+#[cfg(feature = "cuda")]
+fn logup_dev(ctx: &mut Ctx, gamma: E, place: &[Place], n: usize) -> Res<(E, E, Vec<E>, E)> {
+    use crate::gpu::{self, Buf};
+    let spec = ctx.spec;
+    let data = ctx.data.unwrap();
+    let used: usize = place.iter().map(|p| 1usize << p.bits).sum();
+    let q = Buf::new(1 << n);
+    for pl in place {
+        let lk = &spec.lookups[pl.lookup];
+        let mut c = ctx.alpha - gamma * E::from_i64(lk.table as i64 + 1);
+        let mut bp = E::ONE;
+        let mut src = vec![];
+        for l in &lk.cols {
+            c -= bp.mul_f(l.c);
+            src.extend(data.dev_block(spec, l, pl, -bp));
+            bp *= ctx.beta;
         }
-        ls.reverse(); // ls[k] has 2^k entries
-        ls
-    } else {
-        vec![]
-    };
-    let p0 = ctx.ch.msg(|| layers[0].0[0])?;
-    let q0 = ctx.ch.msg(|| layers[0].1[0])?;
+        gpu::lin(&q, pl.off, 1 << pl.bits, c, &src);
+    }
+    gpu::lin(&q, used, (1 << n) - used, E::ONE, &[]);
+    let mut ls: Vec<(Option<Buf<E>>, Buf<E>)> = vec![(None, q)];
+    for _ in 0..n {
+        let (p, q) = ls.last().unwrap();
+        let (np, nq) = gpu::frac_up(p.as_ref(), q);
+        ls.push((Some(np), nq));
+    }
+    gpu::sync();
+    ctx.mark("logup: leaves and tree");
+    let (rp, rq) = ls.pop().unwrap();
+    let p0 = ctx.ch.msg(|| rp.unwrap().get(0, 1)[0])?;
+    let q0 = ctx.ch.msg(|| rq.get(0, 1)[0])?;
     check(q0 != E::ZERO, "logup root denominator")?;
     let (mut r, mut a, mut b): (Vec<E>, E, E) = (vec![], p0, q0);
-    // layer k (2^k entries) from layer k + 1. Inner layers: tables 0 eq, 1 P0, 2 P1, 3 Q0, 4 Q1.
-    // The leaf layer has P = 1: tables 0 eq, 1 Q0, 2 Q1, and its P values are not sent.
-    let gpu_free = |v: &Vec<E>, o: usize| -> Vec<E> { v.iter().skip(o).step_by(2).copied().collect() };
     for k in 0..n {
         let lam = ctx.ch.challenge();
         let leaf = k + 1 == n;
-        let terms: Vec<Term> = if leaf {
-            vec![term(E::ONE, &[0, 2]), term(E::ONE, &[0, 1]), term(lam, &[0, 1, 2])]
-        } else {
-            vec![term(E::ONE, &[0, 1, 4]), term(E::ONE, &[0, 2, 3]), term(lam, &[0, 3, 4])]
+        let (mut p, mut q) = ls.pop().unwrap();
+        let mut st = GkrState { claim: a + lam * b, pref: E::ONE, rho: vec![] };
+        // rounds with at least 2^10 pairs on the GPU, the rest on the CPU
+        while k - st.rho.len() > 10 {
+            let j = st.rho.len();
+            let h = gpu::gkr_round(p.as_ref(), &q, &r[j + 1..], lam);
+            let x = st.round(&mut ctx.ch, r[j], h)?;
+            q = gpu::gkr_fold(&q, x);
+            // the leaf layer's numerators are 1, so folding leaves them 1
+            p = p.map(|p| gpu::gkr_fold(&p, x));
+        }
+        let split = |v: &Vec<E>, o: usize| -> Vec<E> { v.iter().skip(o).step_by(2).copied().collect() };
+        let hq = q.get(0, q.n);
+        let mut t = match &p {
+            Some(p) => { let hp = p.get(0, p.n); vec![split(&hp, 0), split(&hp, 1)] }
+            None => vec![],
         };
-        let tabs = if ctx.prover() {
-            let (p, q) = &layers[k + 1];
-            Some(if leaf {
-                vec![eq_table(&r), gpu_free(q, 0), gpu_free(q, 1)]
-            } else {
-                vec![eq_table(&r), gpu_free(p, 0), gpu_free(p, 1), gpu_free(q, 0), gpu_free(q, 1)]
-            })
-        } else {
-            None
-        };
-        let (rho, fin, finals) = crate::sumcheck::sumcheck_keep(&mut ctx.ch, k, 3, a + lam * b, tabs, &terms)?;
+        t.extend([split(&hq, 0), split(&hq, 1)]);
+        drop((p, q));
+        let (rho, _, finals) = gkr_layer_rest(&mut ctx.ch, &r, lam, st, t, leaf)?;
         let (pa, pb, qa, qb) = if leaf {
             let v = ctx.ch.msgs_n(2, || finals[1..3].to_vec())?;
             (E::ONE, E::ONE, v[0], v[1])
@@ -519,56 +907,70 @@ fn logup_gkr(ctx: &mut Ctx, lk: &Lookup) -> Res<E> {
             let v = ctx.ch.msgs_n(4, || finals[1..5].to_vec())?;
             (v[0], v[1], v[2], v[3])
         };
-        let e = eq_eval(&r, &rho);
-        check(fin == e * (pa * qb + pb * qa + lam * qa * qb), &format!("logup gkr {} layer {k}", lk.name))?;
         let tau = ctx.ch.challenge();
         r = [vec![tau], rho].concat();
         a = pa + tau * (pb - pa);
         b = qa + tau * (qb - qa);
     }
-    check(a == E::ONE, &format!("logup gkr {} numerators", lk.name))?;
-    let mut f = E::ZERO;
-    let mut bp = E::ONE;
-    for l in &lk.cols {
-        f += ctx.claim_lin(l, &r)? * bp;
-        bp *= ctx.beta;
-    }
-    check(ctx.alpha - f == b, &format!("logup gkr {} leaves", lk.name))?;
-    Ok(p0 * q0.inv())
+    Ok((p0, q0, r, b))
 }
 
 /// v5: every lookup in one fraction tree. Lookup i fills an aligned block of a 2^nt array
 /// (largest first) with leaves 1 / (alpha - f_i - gamma (table + 1)); the rest is padding 1 / 1,
 /// so every numerator is 1 and the padding adds a public count. Returns the lookups' total.
-pub(crate) fn merged_layout(spec: &Spec) -> (Vec<(usize, usize)>, usize) {
-    let mut order: Vec<usize> = (0..spec.lookups.len()).collect();
-    order.sort_by(|a, b| spec.lookups[*b].bits.cmp(&spec.lookups[*a].bits).then(a.cmp(b)));
+pub fn merged_layout(spec: &Spec) -> (Vec<Place>, usize) {
+    let mut place = vec![];
+    for (i, lk) in spec.lookups.iter().enumerate() {
+        for (k, p) in spec.lookup_parts(lk).iter().enumerate() {
+            place.extend(p.blocks.iter().enumerate().map(|(b, bl)| Place { lookup: i, part: k, block: b, off: 0, bits: bl.bits }));
+        }
+    }
+    place.sort_by_key(|p| std::cmp::Reverse(p.bits));
     let mut off = 0usize;
-    let mut place = vec![(0usize, 0usize); spec.lookups.len()];
-    for &i in &order {
-        place[i] = (off, spec.lookups[i].bits);
-        off += 1 << spec.lookups[i].bits;
+    for p in &mut place {
+        p.off = off;
+        off += 1 << p.bits;
     }
     let nt = (off.max(2) - 1).ilog2() as usize + 1;
     (place, nt)
 }
 
+/// Where one block of a lookup's entries sits among the leaves.
+pub struct Place {
+    pub lookup: usize,
+    pub part: usize,
+    pub block: usize,
+    pub off: usize,
+    pub bits: usize,
+}
+
 fn logup_merged(ctx: &mut Ctx, gamma: E) -> Res<E> {
     let spec = ctx.spec;
     let (place, n) = merged_layout(spec);
-    let used: usize = place.iter().map(|p| 1usize << p.1).sum();
+    let used: usize = place.iter().map(|p| 1usize << p.bits).sum();
     let pad = (1usize << n) - used;
+    #[cfg(feature = "cuda")]
+    if ctx.data.is_some_and(|d| d.on_gpu()) {
+        let (p0, q0, r, b) = logup_dev(ctx, gamma, &place, n)?;
+        return logup_leaves(ctx, gamma, &place, &r, b).map(|_| p0 * q0.inv() - E::from_i64(pad as i64));
+    }
     // prover: leaves q, then layers up; the leaf layer's numerators are all 1 and not stored
     let layers: Vec<(Vec<E>, Vec<E>)> = if ctx.prover() {
         let mut q = crate::field::par_filled(1 << n, E::ONE);
-        for (i, lk) in spec.lookups.iter().enumerate() {
-            let (o, b) = place[i];
+        for pl in &place {
+            let lk = &spec.lookups[pl.lookup];
             let tag = ctx.alpha - gamma * E::from_i64(lk.table as i64 + 1);
-            let d = &mut q[o..o + (1 << b)];
+            let d = &mut q[pl.off..pl.off + (1 << pl.bits)];
             d.par_iter_mut().for_each(|d| *d = tag);
             let mut bp = E::ONE;
             for l in &lk.cols {
-                let col = ctx.mat_lin(l, lk.bits);
+                if l.terms.is_empty() {
+                    let k = bp.mul_f(l.c);
+                    d.par_iter_mut().for_each(|a| *a -= k);
+                    bp *= ctx.beta;
+                    continue;
+                }
+                let col = lin_block(spec, ctx.data.unwrap(), l, pl);
                 d.par_iter_mut().zip(col.par_iter()).for_each(|(a, &x)| *a -= bp.mul_f(x));
                 bp *= ctx.beta;
             }
@@ -635,16 +1037,80 @@ fn logup_merged(ctx: &mut Ctx, gamma: E) -> Res<E> {
         b = qa + tau * (qb - qa);
     }
     check(a == E::ONE, "logup gkr numerators")?;
-    // the leaf denominators at r: each block's (tag - f_i), padding 1
+    logup_leaves(ctx, gamma, &place, &r, b)?;
+    Ok(p0 * q0.inv() - E::from_i64(pad as i64))
+}
+
+/// Prover: a part's values at the point `low` for each value c < m of its trimmed bits.
+fn corners(ctx: &Ctx, want: &[(usize, usize)], r: &[E]) -> Vec<Vec<E>> {
+    let (spec, data) = (ctx.spec, ctx.data.unwrap());
+    // (length, position) of every slice
+    let slices: Vec<Vec<(usize, usize)>> = want.iter().map(|&(t, k)| {
+        let p = &spec.tensors[t].parts[k];
+        p.blocks.iter().flat_map(|b| (0..1usize << (b.bits - p.low())).map(|c| (p.low(), b.off + (c << p.low())))).collect()
+    }).collect();
+    #[cfg(feature = "cuda")]
+    if ctx.on_gpu() {
+        let mut by_len: std::collections::BTreeMap<usize, Vec<(usize, usize, *const F)>> = Default::default();
+        for (i, (v, &(t, _))) in slices.iter().zip(want).enumerate() {
+            for (c, &(n, off)) in v.iter().enumerate() {
+                by_len.entry(n).or_default().push((i, c, data.dev_packed(spec.tensors[t].commit, off, 1 << n)));
+            }
+        }
+        let mut out: Vec<Vec<E>> = slices.iter().map(|v| vec![E::ZERO; v.len()]).collect();
+        for (n, l) in by_len {
+            let ptrs: Vec<*const F> = l.iter().map(|x| x.2).collect();
+            for ((i, c, _), v) in l.iter().zip(crate::gpu::evals(&ptrs, &r[..n])) {
+                out[*i][*c] = v;
+            }
+        }
+        return out;
+    }
+    slices.par_iter().zip(want).map(|(v, &(t, _))| v.iter().map(|&(n, off)| eval_f(&data.packed(spec.tensors[t].commit)[off..off + (1 << n)], &r[..n])).collect()).collect()
+}
+
+/// The leaf denominators at r: each block's (tag - f_i), padding 1.
+///
+/// All blocks of a part sit at the same low point, so the prover sends the part's value there for
+/// each value of the trimmed bits. Those give every block's leaf value, and one random point for
+/// the trimmed bits leaves a single claim per part.
+fn logup_leaves(ctx: &mut Ctx, gamma: E, place: &[Place], r: &[E], b: E) -> Res<()> {
+    let spec = ctx.spec;
+    let mut want: Vec<(usize, usize)> = vec![];
+    let mut at: HashMap<(usize, usize), usize> = HashMap::new();
+    for lk in &spec.lookups {
+        for v in lk.cols.iter().flat_map(|l| &l.terms) {
+            for k in 0..spec.tensors[v.1.t].parts.len() {
+                at.entry((v.1.t, k)).or_insert_with(|| { want.push((v.1.t, k)); want.len() - 1 });
+            }
+        }
+    }
+    let part = |i: usize| -> &Part { &spec.tensors[want[i].0].parts[want[i].1] };
+    let total: usize = (0..want.len()).map(|i| part(i).m).sum();
+    let sent = if ctx.prover() { corners(ctx, &want, r).concat() } else { vec![] };
+    let sent = ctx.ch.msgs_n(total, || sent)?;
+    let mut vals: Vec<&[E]> = vec![];
+    let mut o = 0;
+    for i in 0..want.len() {
+        vals.push(&sent[o..o + part(i).m]);
+        o += part(i).m;
+    }
     let mut qv = E::ZERO;
     let mut occ = E::ZERO;
-    for (i, lk) in spec.lookups.iter().enumerate() {
-        let (o, bits) = place[i];
-        let sel = eq_index(&r[bits..], o >> bits);
+    for pl in place {
+        let lk = &spec.lookups[pl.lookup];
+        let sel = eq_index(&r[pl.bits..], pl.off >> pl.bits);
         let mut f = E::ZERO;
         let mut bp = E::ONE;
         for l in &lk.cols {
-            f += ctx.claim_lin(l, &r[..bits])? * bp;
+            let mut c = E::from_f(l.c);
+            for (k, v) in &l.terms {
+                let i = at[&(v.t, pl.part)];
+                let (p, low) = (part(i), part(i).low());
+                let c0 = p.blocks[pl.block].c0;
+                c += vals[i][c0..c0 + (1 << (pl.bits - low))].iter().enumerate().fold(E::ZERO, |a, (c, x)| a + eq_index(&r[low..pl.bits], c) * *x).mul_f(*k);
+            }
+            f += c * bp;
             bp *= ctx.beta;
         }
         qv += sel * (ctx.alpha - gamma * E::from_i64(lk.table as i64 + 1) - f);
@@ -652,14 +1118,54 @@ fn logup_merged(ctx: &mut Ctx, gamma: E) -> Res<E> {
     }
     qv += E::ONE - occ;
     check(qv == b, "logup gkr leaves")?;
-    Ok(p0 * q0.inv() - E::from_i64(pad as i64))
+    let top = ctx.rand(3);
+    for (i, &(t, k)) in want.iter().enumerate() {
+        let (p, d) = (part(i), &spec.tensors[t]);
+        let v = (0..1usize << p.t).fold(E::ZERO, |a, c| a + eq_index(&top[..p.t], c) * if c < p.m { vals[i][c] } else { E::from_f(d.pad) });
+        let pt = [&r[..p.low()], &top[..p.t]].concat();
+        ctx.claims.push(match d.shape {
+            Shape::Trim { .. } => Claim { t, part: None, pt: d.dense_point(&pt), v },
+            Shape::Fold { .. } => Claim { t, part: Some(k), pt, v },
+        });
+    }
+    Ok(())
+}
+
+/// A GKR layer sumcheck in progress.
+struct GkrState {
+    claim: E,
+    pref: E,
+    rho: Vec<E>,
+}
+impl GkrState {
+    /// Send round j's polynomial c eq(r_j, X) h(X) from h(0) and h(2); returns the challenge.
+    fn round(&mut self, ch: &mut Chan, rj: E, (h0, h2): (E, E)) -> Res<E> {
+        // claim = pref ((1 - rj) h0 + rj h1)
+        let h1 = (self.claim * self.pref.inv() - (E::ONE - rj) * h0) * rj.inv();
+        let h3 = h0 - h1 * E::from_i64(3) + h2 * E::from_i64(3);
+        let eqx = |x: i64| (E::ONE - rj) * E::from_i64(1 - x) + rj * E::from_i64(x);
+        let ev = vec![self.pref * eqx(0) * h0, self.pref * eqx(1) * h1, self.pref * eqx(2) * h2, self.pref * eqx(3) * h3];
+        let ev = ch.msgs_n(4, || ev)?;
+        check(ev[0] + ev[1] == self.claim, &format!("sumcheck round {}", self.rho.len()))?;
+        let x = ch.challenge();
+        self.claim = crate::sumcheck::interp(&ev, x);
+        self.rho.push(x);
+        self.pref *= (E::ONE - rj) * (E::ONE - x) + rj * x;
+        Ok(x)
+    }
 }
 
 /// Prover's GKR layer sumcheck for sum_x eq(r, x) (P0 Q1 + P1 Q0 + lam Q0 Q1)(x) (leaf: P = 1),
 /// low variable first. The eq factor is split off (Gruen): round j's polynomial is
 /// c eq(r_j, X) h(X) with h quadratic, from h(0), h(2) and the claim. Messages are the same as
 /// the generic sumcheck's, so the verifier runs `sumcheck_keep`.
-fn gkr_layer_prove(ch: &mut Chan, r: &[E], lam: E, mut claim: E, mut t: Vec<Vec<E>>, leaf: bool) -> Res<(Vec<E>, E, Vec<E>)> {
+fn gkr_layer_prove(ch: &mut Chan, r: &[E], lam: E, claim: E, t: Vec<Vec<E>>, leaf: bool) -> Res<(Vec<E>, E, Vec<E>)> {
+    gkr_layer_rest(ch, r, lam, GkrState { claim, pref: E::ONE, rho: vec![] }, t, leaf)
+}
+
+/// The layer's remaining rounds, from tables already folded by `st.rho`.
+fn gkr_layer_rest(ch: &mut Chan, r_all: &[E], lam: E, mut st: GkrState, mut t: Vec<Vec<E>>, leaf: bool) -> Res<(Vec<E>, E, Vec<E>)> {
+    let r = &r_all[st.rho.len()..];
     let k = r.len();
     let nt = t.len();
     // suffix eq tables: es[j] = eq(r[j+1..], .), size 2^(k-1-j)
@@ -696,31 +1202,17 @@ fn gkr_layer_prove(ch: &mut Chan, r: &[E], lam: E, mut claim: E, mut t: Vec<Vec<
             })
             .reduce(|| (E::ZERO, E::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
     };
-    let mut pref = E::ONE;
-    let mut rho = Vec::with_capacity(k);
     let mut h = if k > 0 { Some(eval(&t, &es[0])) } else { None };
     for j in 0..k {
-        let (h0, h2) = h.take().unwrap();
-        let rj = r[j];
-        // claim = pref ((1 - rj) h0 + rj h1)
-        let h1 = (claim * pref.inv() - (E::ONE - rj) * h0) * rj.inv();
-        let h3 = h0 - h1 * E::from_i64(3) + h2 * E::from_i64(3);
-        let eqx = |x: i64| (E::ONE - rj) * E::from_i64(1 - x) + rj * E::from_i64(x);
-        let ev = vec![pref * eqx(0) * h0, pref * eqx(1) * h1, pref * eqx(2) * h2, pref * eqx(3) * h3];
-        let ev = ch.msgs_n(4, || ev)?;
-        check(ev[0] + ev[1] == claim, &format!("sumcheck round {j}"))?;
-        let x = ch.challenge();
-        claim = crate::sumcheck::interp(&ev, x);
-        rho.push(x);
-        pref *= (E::ONE - rj) * (E::ONE - x) + rj * x;
+        let x = st.round(ch, r[j], h.take().unwrap())?;
         t = t.into_par_iter().map(|tb| crate::mle::fold(&tb, x)).collect();
         if j + 1 < k {
             h = Some(eval(&t, &es[j + 1]));
         }
     }
-    let mut finals = vec![pref];
+    let mut finals = vec![st.pref];
     finals.extend(t.iter().map(|v| v[0]));
-    Ok((rho, claim, finals))
+    Ok((st.rho, st.claim, finals))
 }
 
 /// Table side with tags: the prover sends each table's sum; their total must equal the lookups'
@@ -730,7 +1222,7 @@ fn table_side_tagged(ctx: &mut Ctx, gamma: E, total: E) -> Res<()> {
     let mut sums = vec![];
     for (ti, tab) in spec.tables.iter().enumerate() {
         let tag = ctx.alpha - gamma * E::from_i64(ti as i64 + 1);
-        let mut inv: Vec<E> = (0..1usize << TB)
+        let mut inv: Vec<E> = (0..1usize << tab.bits)
             .into_par_iter()
             .map(|j| {
                 let mut t = E::ZERO;
@@ -744,7 +1236,11 @@ fn table_side_tagged(ctx: &mut Ctx, gamma: E, total: E) -> Res<()> {
             .collect();
         batch_inv(&mut inv);
         let sv = if ctx.prover() {
-            let m = ctx.mat_view(&ctx.spec.v(&format!("mult.{}", tab.name)), TB);
+            let m = match ctx.view_tab(&ctx.spec.v(&format!("mult.{}", tab.name)), tab.bits) {
+                Tab::H(v) => v,
+                #[cfg(feature = "cuda")]
+                Tab::D(b) => b.get(0, b.n),
+            };
             m.par_iter().zip(inv.par_iter()).map(|(a, b)| *a * *b).reduce(|| E::ZERO, |a, b| a + b)
         } else {
             E::ZERO
@@ -753,7 +1249,7 @@ fn table_side_tagged(ctx: &mut Ctx, gamma: E, total: E) -> Res<()> {
         sums.push(s);
         let terms = [crate::sumcheck::term(E::ONE, &[0, 1])];
         let inv2 = inv.clone();
-        let (rho, fin) = ctx.sc(TB, 2, s, |c| vec![c.mat_view(&c.spec.v(&format!("mult.{}", tab.name)), TB), inv2], &terms)?;
+        let (rho, fin) = ctx.sc(tab.bits, 2, s, |c| vec![c.view_tab(&c.spec.v(&format!("mult.{}", tab.name)), tab.bits), Tab::H(inv2)], &terms)?;
         let m = ctx.claim(tab.mult, &rho)?;
         let iv = crate::mle::eval_e(&inv, &rho);
         check(fin == m * iv, &format!("logup table {}", tab.name))?;
@@ -764,81 +1260,32 @@ fn table_side_tagged(ctx: &mut Ctx, gamma: E, total: E) -> Res<()> {
     Ok(())
 }
 
-/// v0/v1: committed inverses h = 1 / (alpha - f).
-fn witness_inv(ctx: &mut Ctx, tsum: &mut [E]) -> Res<()> {
-    let spec = ctx.spec;
-    let half = E::half();
-    for lk in &spec.lookups {
-        let n = lk.bits;
-        // sum of h from its MLE at (1/2, ..., 1/2)
-        let hp = vec![half; n];
-        let re = ctx.claim(lk.h.0, &hp)?;
-        let im = ctx.claim(lk.h.1, &hp)?;
-        tsum[lk.table] += h_value(re, im).mul_f(F::pow2(n as u32));
-        // zero-check: sum_x eq(z, x) (alpha h - h f - 1) = 0
-        let z = ctx.rand(n);
-        let al = ctx.alpha;
-        let terms = [
-            crate::sumcheck::term(al, &[0, 1]),
-            crate::sumcheck::term(-E::ONE, &[0, 1, 2]),
-            crate::sumcheck::term(-E::ONE, &[0]),
-        ];
-        let (rho, fin) = ctx.sc(
-            n,
-            3,
-            E::ZERO,
-            |c| {
-                let hr = c.tensor(lk.h.0);
-                let hi = c.tensor(lk.h.1);
-                let h: Vec<E> = hr.par_iter().zip(hi.par_iter()).map(|(a, b)| E(*a, *b)).collect();
-                vec![eq_table(&z), h, lookup_f(c, lk)]
-            },
-            &terms,
-        )?;
-        let re = ctx.claim(lk.h.0, &rho)?;
-        let im = ctx.claim(lk.h.1, &rho)?;
-        let mut f = E::ZERO;
-        let mut bp = E::ONE;
-        for l in &lk.cols {
-            f += ctx.claim_lin(l, &rho)? * bp;
-            bp *= ctx.beta;
-        }
-        let hv = h_value(re, im);
-        let e = eq_eval(&z, &rho);
-        check(fin == e * (al * hv - hv * f - E::ONE), &format!("logup zero-check {}", lk.name))?;
-    }
-    Ok(())
-}
-
-fn table_side(ctx: &mut Ctx, tsum: &[E]) -> Res<()> {
-    let spec = ctx.spec;
-    for (ti, tab) in spec.tables.iter().enumerate() {
-        // public 1 / (alpha - t_j)
-        let mut inv: Vec<E> = (0..1usize << TB)
-            .into_par_iter()
-            .map(|j| {
-                let mut t = E::ZERO;
-                let mut bp = E::ONE;
-                for c in &tab.cols {
-                    t += bp.mul_f(c[j]);
-                    bp *= ctx.beta;
-                }
-                ctx.alpha - t
-            })
-            .collect();
-        batch_inv(&mut inv);
-        let terms = [crate::sumcheck::term(E::ONE, &[0, 1])];
-        let inv2 = inv.clone();
-        let (rho, fin) = ctx.sc(TB, 2, tsum[ti], |c| vec![c.mat_view(&c.spec.v(&format!("mult.{}", tab.name)), TB), inv2], &terms)?;
-        let m = ctx.claim(tab.mult, &rho)?;
-        let iv = crate::mle::eval_e(&inv, &rho);
-        check(fin == m * iv, &format!("logup table {}", tab.name))?;
-    }
-    ctx.mark("logup: table side");
-    Ok(())
-}
-
 // ------------------------------------------------------------------ batched openings
+
+/// What the entries that are not stored add to a claim's value.
+fn pad_value(d: &TDecl, c: &Claim) -> E {
+    match d.shape {
+        Shape::Trim { s, t, m } if m < 1 << t => (E::ONE - lt_const_eval(&c.pt[s..s + t], m)).mul_f(d.pad),
+        _ => E::ZERO, // a folded tensor's padding is 0
+    }
+}
+
+/// A claim's weights on one block of the packed vector: scale eq(point, .), or `fold_eval`.
+enum Weights {
+    Box(E, Vec<E>),
+    Fold(usize),
+}
+
+fn claim_weights<'s>(d: &'s TDecl, c: &Claim) -> Vec<(&'s Block, Weights)> {
+    let boxes = |p: &'s Part, pt: Vec<E>| -> Vec<(&'s Block, Weights)> {
+        p.blocks.iter().map(|b| (b, Weights::Box(eq_index(&pt[b.bits..], b.c0 >> (b.bits - p.low())), pt[..b.bits].to_vec()))).collect()
+    };
+    match (d.shape, c.part) {
+        (Shape::Trim { s, t, .. }, _) => boxes(&d.parts[0], [&c.pt[..s], &c.pt[s + t..], &c.pt[s..s + t]].concat()),
+        (Shape::Fold { .. }, Some(k)) => boxes(&d.parts[k], c.pt.clone()),
+        (Shape::Fold { .. }, None) => d.parts.iter().enumerate().flat_map(|(k, p)| p.blocks.iter().map(move |b| (b, Weights::Fold(k)))).collect(),
+    }
+}
 
 /// Reduce every claim on commitment `cm` to one point, then open it.
 pub fn open_commitment(ctx: &mut Ctx, cm: usize, root: &[u8; 32], opening: Option<&pcs::Opening>) -> Res<Option<pcs::Opening>> {
@@ -852,29 +1299,57 @@ pub fn open_commitment(ctx: &mut Ctx, cm: usize, root: &[u8; 32], opening: Optio
     let mut total = E::ZERO;
     for &i in &idx {
         lp.push(acc);
-        total += acc * ctx.claims[i].v;
+        total += acc * (ctx.claims[i].v - pad_value(&spec.tensors[ctx.claims[i].t], &ctx.claims[i]));
         acc *= lam;
     }
     // one sumcheck on W . P, fused with the commitment's opening (pcs.rs)
     let (rho, fin, pv, op) = if ctx.prover() {
-        // W = sum_k l_k eq(pt_k, .) placed at each claim's tensor; per tensor, eq splits into
-        // a low half and a high half, so each block of W is one pass over its claims
-        let mut by_t: Vec<(usize, Vec<(E, &[E])>)> = vec![];
+        // W = sum_k l_k (claim k's weights); on a block, eq splits into a low half and a high
+        // half, so each block of W is one pass over its claims
+        let mut by_b: std::collections::BTreeMap<usize, (usize, Vec<(E, Vec<E>)>)> = Default::default();
+        // (tensor, part, block, claims (scale, padded point)) of the folded tensors
+        let mut folds: std::collections::BTreeMap<(usize, usize), Vec<(E, &[E])>> = Default::default();
         for (k, &i) in idx.iter().enumerate() {
             let c = &ctx.claims[i];
-            match by_t.iter_mut().find(|e| e.0 == c.t) {
-                Some(e) => e.1.push((lp[k], &c.pt[..])),
-                None => by_t.push((c.t, vec![(lp[k], &c.pt[..])])),
+            for (b, w) in claim_weights(&spec.tensors[c.t], c) {
+                match w {
+                    Weights::Box(e, pt) => by_b.entry(b.off).or_insert((b.bits, vec![])).1.push((lp[k] * e, pt)),
+                    Weights::Fold(part) => {
+                        let l = folds.entry((c.t, part)).or_default();
+                        if l.last() != Some(&(lp[k], &c.pt[..])) {
+                            l.push((lp[k], &c.pt[..]));
+                        }
+                    }
+                }
             }
         }
+        let d = ctx.data.unwrap();
+        #[cfg(feature = "cuda")]
+        if let Some(dev) = &d.cm[cm].as_ref().unwrap().dev {
+            let w = crate::gpu::Buf::new(1 << n);
+            crate::gpu::zero(&w);
+            for (off, (bits, list)) in &by_b {
+                let l: Vec<(E, &[E])> = list.iter().map(|(e, p)| (*e, &p[..])).collect();
+                crate::gpu::claims(&w, *off, *bits, &l);
+            }
+            for (&(t, k), list) in &folds {
+                let d = &spec.tensors[t];
+                let Shape::Fold { tb, .. } = d.shape else { unreachable!() };
+                for b in &d.parts[k].blocks {
+                    crate::gpu::fold_claims(&w, b.off, b.bits, b.c0 << d.parts[k].low(), tb, k, list);
+                }
+            }
+            crate::gpu::prof("open: claim table");
+            let (rho, fin, pv, op) = pcs::prove_dev(&mut ctx.ch, n, total, w, dev)?;
+            return Ok(op).and_then(|op| { opened_value(ctx, cm, &idx, &lp, &rho, fin, pv)?; Ok(op) });
+        }
         let mut w = crate::field::par_filled(1 << n, E::ZERO);
-        for (t, list) in &by_t {
-            let d = &spec.tensors[*t];
-            let b = d.bits;
+        for (&off, (b, list)) in &by_b {
+            let b = *b;
             let lo = b / 2;
             let los: Vec<Vec<E>> = list.iter().map(|(_, pt)| eq_table(&pt[..lo])).collect();
             let his: Vec<Vec<E>> = list.iter().map(|(l, pt)| eq_table(&pt[lo..]).into_iter().map(|x| x * *l).collect()).collect();
-            w[d.off..d.off + (1 << b)].par_chunks_mut(1 << lo).enumerate().for_each(|(xh, blk)| {
+            w[off..off + (1 << b)].par_chunks_mut(1 << lo).enumerate().for_each(|(xh, blk)| {
                 for (el, eh) in los.iter().zip(&his) {
                     let c = eh[xh];
                     for (x, e) in blk.iter_mut().zip(el) {
@@ -883,20 +1358,49 @@ pub fn open_commitment(ctx: &mut Ctx, cm: usize, root: &[u8; 32], opening: Optio
                 }
             });
         }
+        for (&(t, k), list) in &folds {
+            let d = &spec.tensors[t];
+            let Shape::Fold { tb, .. } = d.shape else { unreachable!() };
+            let eqs: Vec<FoldEq> = list.iter().map(|(l, z)| FoldEq::new(tb, z, *l)).collect();
+            for b in &d.parts[k].blocks {
+                let c0 = b.c0 << d.parts[k].low();
+                w[b.off..b.off + (1 << b.bits)].par_iter_mut().enumerate().for_each(|(y, o)| {
+                    let x = d.dense(k, y + c0);
+                    *o += eqs.iter().fold(E::ZERO, |a, e| a + e.at(x));
+                });
+            }
+        }
         ctx.mark(&format!("opening: claim table {cm}"));
-        let d = ctx.data.unwrap();
-        pcs::prove_or_verify(&mut ctx.ch, n, total, Some((w, &d.cv[cm][..], d.cm[cm].as_ref().unwrap())), root, None)?
+        pcs::prove_or_verify(&mut ctx.ch, n, total, Some((w, d.packed(cm), d.cm[cm].as_ref().unwrap())), root, None)?
     } else {
         pcs::prove_or_verify(&mut ctx.ch, n, total, None, root, opening)?
     };
+    opened_value(ctx, cm, &idx, &lp, &rho, fin, pv)?;
+    Ok(op)
+}
+
+/// The opening's last value is W~(rho) P~(rho).
+fn opened_value(ctx: &Ctx, cm: usize, idx: &[usize], lp: &[E], rho: &[E], fin: E, pv: E) -> Res<()> {
     let mut wv = E::ZERO;
     for (k, &i) in idx.iter().enumerate() {
         let c = &ctx.claims[i];
-        let d = &spec.tensors[c.t];
-        wv += lp[k] * eq_eval(&c.pt, &rho[..d.bits]) * eq_index(&rho[d.bits..], d.off >> d.bits);
+        let d = &ctx.spec.tensors[c.t];
+        for (b, w) in claim_weights(d, c) {
+            let at = &rho[..b.bits];
+            let v = match w {
+                Weights::Box(e, pt) => e * eq_eval(&pt, at),
+                Weights::Fold(part) => {
+                    let (Shape::Fold { tb, .. }, p) = (d.shape, &d.parts[part]) else { unreachable!() };
+                    // the block fixes the top bits of the part's index
+                    let e = b.bits - p.low();
+                    let fixed = (e..p.t).map(|j| if (b.c0 >> j) & 1 == 1 { E::ONE } else { E::ZERO });
+                    fold_eval(tb, part, &c.pt, &at.iter().copied().chain(fixed).collect::<Vec<_>>())
+                }
+            };
+            wv += lp[k] * v * eq_index(&rho[b.bits..], b.off >> b.bits);
+        }
     }
-    check(fin == wv * pv, &format!("batch opening of commitment {cm}"))?;
-    Ok(op)
+    check(fin == wv * pv, &format!("batch opening of commitment {cm}"))
 }
 
 #[cfg(test)]
